@@ -153,11 +153,16 @@ class RomanOpticalModel(Model):
     If omitted, the name is inferred from the bandpass. Roman names are converted to
     GalSim names internally.
 
+    Fitted extra aberrations and ``aberration_prior_sigma`` are in waves at the named
+    Roman filter's effective wavelength, following GalSim's ``extra_aberrations`` convention.
+    The nominal aberrations retain GalSim's wavelength dependence in chromatic models.
+
     The expensive GalSim Roman PSF construction is approximated across each SCA by evaluating
     PSFs at a small set of fixed sample points and interpolating between them at each star
     position. ``nominal_interp='bilinear'`` uses the four SCA corners; ``'five_point'`` adds
     the SCA center and uses a five-term basis ``[1, x, y, x*y, (x^2+y^2)]`` in normalized
-    coordinates.
+    coordinates. Each sample uses GalSim's wavelength-dependent nominal aberrations and
+    local pupil mask directly.
 
     The ``aberration_interp`` option controls how the fitted extra aberrations vary across an
     SCA. ``'global'`` and ``'constant'`` both use one fitted aberration vector per SCA in the
@@ -273,34 +278,20 @@ class RomanOpticalModel(Model):
         if sca in self._roman_five_point_data:
             return self._roman_five_point_data[sca]
 
-        aberrations, x_pos, y_pos = galsim.roman.roman_psfs._read_aberrations(sca)
-        center = galsim.PositionD(x_pos[0], y_pos[0])
-
-        # The project aberrations data has aberration values at 5 points on each SCA:
-        # the four corners plus the center.  The center is always at position 0, but
-        # the others aren't necessarily in the same order each time.  So figure out
-        # which one is which.
-        # cf. _interp_aberrations_bilinear in galsim.roman.roman_psfs.py
-        ll = ul = lr = ur = None
-        for i in range(1, 5):
-            if x_pos[i] < x_pos[0] and y_pos[i] < y_pos[0]:
-                ll = i
-            if x_pos[i] < x_pos[0] and y_pos[i] > y_pos[0]:
-                ul = i
-            if x_pos[i] > x_pos[0] and y_pos[i] < y_pos[0]:
-                lr = i
-            if x_pos[i] > x_pos[0] and y_pos[i] > y_pos[0]:
-                ur = i
-        assert None not in (ll, ul, lr, ur)
-
-        # Order as (ll, lr, ul, ur, center) to match the rest of this class.
-        idx = (ll, lr, ul, ur, 0)
-        points = tuple(galsim.PositionD(x_pos[i], y_pos[i]) for i in idx)
+        # Sample profiles at the four corners and the center.
+        size = self.sca_size
+        points = (
+            galsim.PositionD(0.0, 0.0),
+            galsim.PositionD(size, 0.0),
+            galsim.PositionD(0.0, size),
+            galsim.PositionD(size, size),
+            galsim.PositionD(size / 2, size / 2),
+        )
 
         # Build the solver matrix for basis [1, x, y, xy, x^2+y^2].
         basis = np.empty((5, 5), dtype=float)
-        px = np.array([x_pos[i] for i in idx], dtype=float)
-        py = np.array([y_pos[i] for i in idx], dtype=float)
+        px = np.array([point.x for point in points], dtype=float)
+        py = np.array([point.y for point in points], dtype=float)
         basis[0,:] = 1.0
         basis[1,:] = px
         basis[2,:] = py
@@ -312,15 +303,7 @@ class RomanOpticalModel(Model):
         # sample values are w = B^{-1} phi(target), so that f(target) = w·s.
         solver = np.linalg.inv(basis)
 
-        # GalSim uses bilinear nominal interpolation, so correct center by adding this delta.
-        bilinear_center = galsim.roman.roman_psfs._interp_aberrations_bilinear(
-            aberrations, x_pos, y_pos, center
-        )
-        delta = np.array(aberrations[0] - bilinear_center, dtype=float)
-        center_delta = np.zeros(self.max_zernike + 1, dtype=float)
-        center_delta[4:] = delta[4:self.max_zernike + 1]
-
-        out = {'points': points, 'solver': solver, 'center_delta': center_delta}
+        out = {'points': points, 'solver': solver}
         self._roman_five_point_data[sca] = out
         return out
 
@@ -604,10 +587,8 @@ class RomanOpticalModel(Model):
             # In constant/global mode, the same per-SCA vector applies everywhere.
             sample_params = np.tile(params, npts).reshape(npts, self._single_point_param_len)
         profiles = []
-        for i, (pt, p) in enumerate(zip(points, sample_params)):
+        for pt, p in zip(points, sample_params):
             extra = self._make_extra_aberrations(p)
-            if self.nominal_interp == 'five_point' and i == 4:
-                extra = extra + self._get_roman_five_point_data(sca)['center_delta']
             profiles.append(
                 galsim.roman.getPSF(
                     sca,
