@@ -188,7 +188,6 @@ class RomanOpticalModel(Model):
         nproc=1,
         logger=None,
     ):
-        self.logger = logger
         self.chromatic = chromatic
         self.max_zernike = int(max_zernike)
         self.aberration_interp = str(aberration_interp)
@@ -222,12 +221,6 @@ class RomanOpticalModel(Model):
         self.sca_size = float(galsim.roman.n_pix)
         self._roman_five_point_data = {}
         self.clear_cache()
-
-    def __getstate__(self):
-        # Do not pickle logger instances for multiprocessing jobs.
-        state = dict(self.__dict__)
-        state['logger'] = None
-        return state
 
     @property
     def param_len(self):
