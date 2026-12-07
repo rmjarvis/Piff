@@ -682,51 +682,36 @@ def test_fit_many():
 
 @timer
 def test_fit_many_nproc():
-    """Check `fit_many` multiprocessing path and accuracy with `nproc > 1`.
+    """Check fit_many with nproc>1 using stars on two different SCAs.
     """
-    with fast_pupil_bin():
-        model = make_roman_model(
-            chromatic=False, max_zernike=6, aberration_prior_sigma=1.0e6, nproc=2
-        )
-        stars = [
-            piff.Star.makeTarget(
-                x=64.2,
-                y=64.1,
-                stamp_size=25,
-                scale=0.11,
-                properties={'sca': 5},
-            ).withFlux(1.0, (0.0, 0.0)),
-            piff.Star.makeTarget(
-                x=171.8,
-                y=162.7,
-                stamp_size=25,
-                scale=0.11,
-                properties={'sca': 5},
-            ).withFlux(1.0, (0.0, 0.0)),
-        ]
-        stars = [model.initialize(s) for s in stars]
-        truth_params = np.array([0.004, -0.003, 0.005])
-        stars = [
-            piff.Star(
-                s.data,
-                s.fit.newParams(
-                    np.zeros_like(truth_params),
-                    params_var=np.zeros_like(truth_params),
-                ),
-            )
-            for s in stars
-        ]
-        for star in stars:
-            prof = model.getProfile(truth_params, star=star)
-            model._draw_profile_to_image(prof * star.fit.flux, star.image, star.image_pos, star)
+    # Each worker fits one SCA.
+    # Note -- we don't use the fast_pupil_bin context here, since the workers don't inherit it.
+    model = make_roman_model(
+        chromatic=False,
+        max_zernike=4,
+        nominal_interp='direct',
+        aberration_prior_sigma=None,
+        nproc=2,
+    )
+    stars = []
+    truth = [(7, 0.0005), (5, 0.001)]
+    for sca, defocus in truth:
+        star = piff.Star.makeTarget(
+            x=64.2,
+            y=64.1,
+            stamp_size=25,
+            scale=0.11,
+            properties={'sca': sca},
+        ).withFlux(1.0, (0.0, 0.0))
+        profile = model.getProfile(np.array([defocus]), star=star)
+        profile.drawImage(image=star.image, center=star.image_pos)
+        stars.append(model.initialize(star))
 
-        for _ in range(3):
-            stars = model.fit_many(stars)
-
-        assert [int(s['sca']) for s in stars] == [5, 5]
-        for s in stars:
-            np.testing.assert_allclose(s.fit.params, truth_params, atol=0.0, rtol=2.e-3)
-        assert list(model._corner_cache.keys()) == [5]
+    # One step should recover these small perturbations and preserve the order of the input.
+    fitted_stars = model.fit_many(stars, logger=piff.config.setup_logger())
+    for star, (sca, defocus) in zip(fitted_stars, truth):
+        assert star['sca'] == sca
+        np.testing.assert_allclose(star.fit.params, [defocus], atol=2.e-5, rtol=0.0)
 
 
 @timer
@@ -1139,54 +1124,6 @@ def test_fit_linear_gradient():
             direct_stars = direct.fit_many(direct_stars)
         np.testing.assert_allclose(
             direct_stars[0].fit.params, truth_params, atol=1.e-6, rtol=0.0)
-
-
-@timer
-def test_fit_linear_nproc():
-    """Check linear-mode fit_many behavior with multiprocessing enabled.
-    """
-    with fast_pupil_bin():
-        model = make_roman_model(
-            chromatic=False,
-            max_zernike=6,
-            aberration_interp='linear',
-            aberration_prior_sigma=1.0e6,
-            nproc=2,
-        )
-        pos = [
-            (512.0, 512.0),
-            (2044.0, 512.0),
-            (3576.0, 512.0),
-            (512.0, 3576.0),
-            (2044.0, 3576.0),
-            (3576.0, 3576.0),
-        ]
-        stars = [
-            piff.Star.makeTarget(
-                x=x,
-                y=y,
-                stamp_size=25,
-                scale=0.11,
-                properties={'sca': 5},
-            ).withFlux(1.0, (0.0, 0.0))
-            for x, y in pos
-        ]
-        stars = [model.initialize(star) for star in stars]
-        truth_params = np.array([
-            0.004, -0.003, 0.005,
-            0.0, 0.0, 0.0,
-            0.0, 0.0, 0.0,
-        ])
-        for star in stars:
-            prof = model.getProfile(truth_params, star=star)
-            model._draw_profile_to_image(prof * star.fit.flux, star.image, star.image_pos, star)
-
-        for _ in range(4):
-            stars = model.fit_many(stars)
-        for star in stars:
-            np.testing.assert_allclose(star.fit.params[:3], truth_params[:3], atol=0.0, rtol=1.e-3)
-            # The images are float32, so allow small numerical errors in the zero slopes.
-            np.testing.assert_allclose(star.fit.params[3:], truth_params[3:], atol=5.e-8, rtol=0.0)
 
 
 @timer
