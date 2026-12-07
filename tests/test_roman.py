@@ -19,6 +19,7 @@ import os
 import shutil
 import tempfile
 from unittest import mock
+import warnings
 
 import numpy as np
 import piff
@@ -720,7 +721,11 @@ def test_chromatic():
     """
     piff.StarData._sed_cache = {}
     # Use even coarser binning than normal for this test, since it's especially slow.
-    with fast_pupil_bin(32):
+    with fast_pupil_bin(32), warnings.catch_warnings():
+        warnings.filterwarnings(
+            'ignore', message='Input pupil plane image may not be sampled well enough!',
+            category=galsim.GalSimWarning,
+        )
         bandpass = galsim.roman.getBandpass('H158').thin(rel_err=0.05)
         flat_bandpass = make_flat(bandpass)
         psf = piff.PSF.process(
