@@ -20,6 +20,8 @@ import galsim
 import galsim.roman
 import numpy as np
 import scipy.linalg
+from scipy.interpolate import RBFInterpolator
+from scipy.spatial import Delaunay
 import copy
 
 from ..interp import Interp
@@ -159,10 +161,22 @@ class RomanOpticalModel(Model):
 
     The expensive GalSim Roman PSF construction is approximated across each SCA by evaluating
     PSFs at a small set of fixed sample points and interpolating between them at each star
-    position. ``nominal_interp='bilinear'`` uses the four SCA corners; ``'five_point'`` adds
-    the SCA center and uses a five-term basis ``[1, x, y, x*y, (x^2+y^2)]`` in normalized
-    coordinates. Each sample uses GalSim's wavelength-dependent nominal aberrations and
-    local pupil mask directly.
+    position. The details of this interpolation is controlled by ``nominal_interp``.
+    The options are:
+
+    - ``'direct'`` evaluates GalSim's PSF at each star position without spatial interpolation.
+    - ``'bilinear2'`` uses bilinear interpolation of the four SCA corners (a 2x2 grid).
+    - ``'triangle2c'`` uses the corners and center, with linear interpolation in each triangle.
+    - ``'quadratic2c'`` uses the corners and center with basis ``[1, x, y, x*y, x^2+y^2]``.
+    - ``'bilinear3'`` (the default) uses a 3x3 grid, with bilinear interpolation in each cell.
+    - ``'spline3'`` uses a thin-plate spline over all nine profiles on a 3x3 grid.
+    - ``'bilinear5'`` uses a 5x5 grid, with bilinear interpolation in each cell.
+
+    Each sample uses GalSim's wavelength-dependent nominal aberrations and local pupil mask.
+    Only the local three or four profiles are combined for triangular or bilinear interpolation,
+    so they are consequently faster for each PSF render. Larger grids require more memory,
+    since all sample profiles are retained per cached SCA. For details about the trade-off
+    of the time/memory vs accuracy, see https://github.com/GalSim-developers/GalSim/pull/1384
 
     The ``aberration_interp`` option controls how the fitted extra aberrations vary across an
     SCA. ``'global'`` and ``'constant'`` both use one fitted aberration vector per SCA in the
@@ -183,7 +197,7 @@ class RomanOpticalModel(Model):
         filter_name=None,
         max_zernike=22,
         aberration_interp='constant',
-        nominal_interp='bilinear',
+        nominal_interp='bilinear3',
         aberration_prior_sigma=0.05,
         nproc=1,
         logger=None,
@@ -191,7 +205,15 @@ class RomanOpticalModel(Model):
         self.chromatic = chromatic
         self.max_zernike = int(max_zernike)
         self.aberration_interp = str(aberration_interp)
+        aliases = {'bilinear': 'bilinear2', 'five_point': 'quadratic2c'}
         self.nominal_interp = str(nominal_interp)
+        if self.nominal_interp in aliases:
+            new_interp = aliases[self.nominal_interp]
+            LoggerWrapper(logger).warning(
+                "nominal_interp='%s' is deprecated. Use nominal_interp='%s' instead.",
+                self.nominal_interp, new_interp,
+            )
+            self.nominal_interp = new_interp
         self.nproc = int(nproc)
         self.bandpass = None
         self.flat_bandpass = None
@@ -202,8 +224,10 @@ class RomanOpticalModel(Model):
             raise ValueError("max_zernike must be in the range 4..22")
         if self.aberration_interp not in ('global', 'constant', 'linear'):
             raise ValueError("aberration_interp must be one of 'global', 'constant', 'linear'")
-        if self.nominal_interp not in ('bilinear', 'five_point'):
-            raise ValueError("nominal_interp must be one of 'bilinear', 'five_point'")
+        methods = ('direct', 'bilinear2', 'triangle2c',
+                   'quadratic2c', 'bilinear3', 'spline3', 'bilinear5')
+        if self.nominal_interp not in methods:
+            raise ValueError("nominal_interp must be one of %s" % (methods,))
         # Save the original for serialization.
         self.orig_prior_sigma = self._parse_prior_sigma(aberration_prior_sigma)
         self.prior_sigma = self._expand_prior_sigma(self.orig_prior_sigma)
@@ -219,7 +243,7 @@ class RomanOpticalModel(Model):
             'nproc': self.nproc,
         }
         self.sca_size = float(galsim.roman.n_pix)
-        self._roman_five_point_data = {}
+        self._setup_spatial_interp()
         self.clear_cache()
 
     @property
@@ -267,38 +291,28 @@ class RomanOpticalModel(Model):
             )
         return sed_eff
 
-    def _get_roman_five_point_data(self, sca):
-        if sca in self._roman_five_point_data:
-            return self._roman_five_point_data[sca]
-
-        # Sample profiles at the four corners and the center.
-        size = self.sca_size
-        points = (
-            galsim.PositionD(0.0, 0.0),
-            galsim.PositionD(size, 0.0),
-            galsim.PositionD(0.0, size),
-            galsim.PositionD(size, size),
-            galsim.PositionD(size / 2, size / 2),
-        )
-
-        # Build the solver matrix for basis [1, x, y, xy, x^2+y^2].
-        basis = np.empty((5, 5), dtype=float)
-        px = np.array([point.x for point in points], dtype=float)
-        py = np.array([point.y for point in points], dtype=float)
-        basis[0,:] = 1.0
-        basis[1,:] = px
-        basis[2,:] = py
-        basis[3,:] = px * py
-        basis[4,:] = px * px + py * py
-        # If f(x,y) = c·phi(x,y), where phi(x,y) = [1, x, y, xy, x^2+y^2],
-        # then sampled values satisfy s = B c, where B[:,k] = phi(x_k,y_k).
-        # For any target point, weights w that interpolate from
-        # sample values are w = B^{-1} phi(target), so that f(target) = w·s.
-        solver = np.linalg.inv(basis)
-
-        out = {'points': points, 'solver': solver}
-        self._roman_five_point_data[sca] = out
-        return out
+    def _setup_spatial_interp(self):
+        if self.nominal_interp == 'direct':
+            return
+        self._ngrid = int(self.nominal_interp.removesuffix('c')[-1])
+        axis = np.linspace(0.0, 1.0, self._ngrid)
+        x, y = np.meshgrid(axis, axis)
+        nodes = np.column_stack((x.ravel(), y.ravel()))
+        if self.nominal_interp.endswith('2c'):
+            nodes = np.concatenate((nodes, [[0.5, 0.5]]))
+        self._sample_points = tuple(galsim.PositionD(*(node * self.sca_size)) for node in nodes)
+        if self.nominal_interp == 'quadratic2c':
+            x, y = nodes.T
+            # Samples s = B c for the basis [1, x, y, xy, x^2+y^2]. At a target
+            # position with basis phi, the interpolating weights are phi @ B^{-1}.
+            basis = np.column_stack((np.ones(len(nodes)), x, y, x*y, x*x+y*y))
+            self._spatial_solver = np.linalg.inv(basis)
+        elif self.nominal_interp == 'triangle2c':
+            self._spatial_triangles = Delaunay(nodes)
+        elif self.nominal_interp == 'spline3':
+            # Interpolating the identity gives the weights of each sample profile.
+            self._spatial_spline = RBFInterpolator(
+                nodes, np.eye(len(nodes)), kernel='thin_plate_spline', degree=1)
 
     def _make_extra_aberrations(self, params):
         # GalSim expects extra_aberrations indexed by Zernike number.  Our parameter vector
@@ -459,7 +473,7 @@ class RomanOpticalModel(Model):
         params = ref.fit.get_params(self._num)
 
         # We're about to change params, so if the sample profiles aren't yet in the cache,
-        # there is not reason now to add them.
+        # there is no reason now to add them.
         sample_base_profiles = self._get_sample_profiles(ref, params, cache=False, sca=sca)
 
         # First draw the base image for each star.
@@ -477,6 +491,11 @@ class RomanOpticalModel(Model):
             jac = np.empty((image.size, nparam), dtype=float)
             group_data.append((star, convert_func, weight, sw, bw, jac, base_image))
 
+        # Only the base images are needed for the derivatives. Release the base profiles
+        # before constructing another grid, which can be large for 25 samples especially.
+        del sample_base_profiles
+        self._corner_cache.pop(sca, None)
+
         # Build the Jacobians using finite differences.
         steps = 0.05 * np.maximum(np.abs(params), 0.02)  # min step = 1.e-3
         for i, step in enumerate(steps):
@@ -488,6 +507,7 @@ class RomanOpticalModel(Model):
             for star, convert_func, _, _, _, jac, base_image in group_data:
                 im1 = self._draw_model_image_from_samples(star, sample_plus_profiles, convert_func)
                 jac[:, i] = ((im1 - base_image) * scale).ravel()
+            del sample_plus_profiles
 
         # Build one SCA-level normal equation from all stars.
         ata_sum = np.zeros((nparam, nparam), dtype=float)
@@ -551,6 +571,10 @@ class RomanOpticalModel(Model):
         return image.array
 
     def _get_sample_profiles(self, star, params, cache=True, sca=None):
+        # Direct mode defers realization until each star is drawn. Carry just the
+        # coefficients through the batch fitting path, rather than retaining one PSF per star.
+        if self.nominal_interp == 'direct':
+            return params
         if sca is None:
             sca = _get_sca(star)
         wcs = star.image.wcs
@@ -562,73 +586,69 @@ class RomanOpticalModel(Model):
             if same_wcs and np.array_equal(cached_params, params):
                 return cached_profiles
 
-        bandpass = self._require_bandpass()
-        wavelength = None if self.chromatic else bandpass.effective_wavelength
-        if self.nominal_interp == 'five_point':
-            points = self._get_roman_five_point_data(sca)['points']
-        else:
-            points = (
-                galsim.PositionD(0.0, 0.0),
-                galsim.PositionD(self.sca_size, 0.0),
-                galsim.PositionD(0.0, self.sca_size),
-                galsim.PositionD(self.sca_size, self.sca_size),
-            )
+        points = self._sample_points
         if self.aberration_interp == 'linear':
             sample_params = self._evaluate_linear_params(params, points)
         else:
-            npts = 5 if self.nominal_interp == 'five_point' else 4
             # In constant/global mode, the same per-SCA vector applies everywhere.
-            sample_params = np.tile(params, npts).reshape(npts, self._single_point_param_len)
-        profiles = []
-        for pt, p in zip(points, sample_params):
-            extra = self._make_extra_aberrations(p)
-            profiles.append(
-                galsim.roman.getPSF(
-                    sca,
-                    self.filter_name,
-                    SCA_pos=pt,
-                    pupil_bin=pupil_bin,
-                    wcs=wcs,
-                    extra_aberrations=extra,
-                    wavelength=wavelength,
-                )
-            )
-        profiles = tuple(profiles)
+            sample_params = [params] * len(points)
+        profiles = tuple(self._get_roman_profile(sca, pt, wcs, p)
+                         for pt, p in zip(points, sample_params))
         if cache:
             self._corner_cache[sca] = (params, wcs, profiles)
         return profiles
 
-    def _interpolate_samples(self, star, sample_profiles):
-        if self.nominal_interp == 'five_point':
-            w_ll, w_lr, w_ul, w_ur, w_c = self._five_point_weights(star)
-            ll, lr, ul, ur, c = sample_profiles
-            return w_ll * ll + w_lr * lr + w_ul * ul + w_ur * ur + w_c * c
-        else:
-            w_ll, w_lr, w_ul, w_ur = self._corner_weights(star)
-            ll, lr, ul, ur = sample_profiles
-            return w_ll * ll + w_lr * lr + w_ul * ul + w_ur * ur
-
-    def _corner_weights(self, star):
-        x = np.clip(star.image_pos.x, 0.0, self.sca_size)
-        y = np.clip(star.image_pos.y, 0.0, self.sca_size)
-        fx = x / self.sca_size
-        fy = y / self.sca_size
-        return (
-            (1.0 - fx) * (1.0 - fy),
-            fx * (1.0 - fy),
-            (1.0 - fx) * fy,
-            fx * fy,
+    def _get_roman_profile(self, sca, position, wcs, params):
+        bandpass = self._require_bandpass()
+        return galsim.roman.getPSF(
+            sca, self.filter_name, SCA_pos=position, pupil_bin=pupil_bin, wcs=wcs,
+            extra_aberrations=self._make_extra_aberrations(params),
+            wavelength=None if self.chromatic else bandpass.effective_wavelength,
         )
 
-    def _five_point_weights(self, star):
-        sca = _get_sca(star)
-        solver = self._get_roman_five_point_data(sca)['solver']
-        x = star.image_pos.x
-        y = star.image_pos.y
-        phi = np.array([1.0, x, y, x * y, x * x + y * y], dtype=float)
-        # Convert basis values at this star position into interpolation weights on the
-        # 5 sample locations (LL, LR, UL, UR, C).
-        return tuple(solver.dot(phi))
+    def _interpolate_samples(self, star, sample_profiles):
+        if self.nominal_interp == 'direct':
+            # The direct method doesn't have samples. We just have the original params
+            # as the "sample_profiles" in this case.
+            params = sample_profiles
+            if self.aberration_interp == 'linear':
+                params = self._evaluate_linear_params(params, [star.image_pos])[0]
+            return self._get_roman_profile(_get_sca(star), star.image_pos, star.image.wcs, params)
+        else:
+            indices, weights = self._sample_weights(star.image_pos)
+            return galsim.Add([sample_profiles[i] * float(weight)
+                               for i, weight in zip(indices, weights)])
+
+    def _sample_weights(self, position):
+        xy = np.array([position.x, position.y]) / self.sca_size
+        # Interpolation uses the nearest edge for positions outside the SCA.
+        # This probably doesn't matter much, since Piff itself only requests PSFs interior
+        # to the SCA. But if a user asks for a PSF slightly outside the SCA, this will do
+        # something sensible without any crazy extrapolation.
+        xy = np.clip(xy, 0.0, 1.0)
+
+        # The return tuple is (indices, weights)
+        # indices is an array of indices of the sample profiles to use for this PSF.
+        # weights is an array of relative weights to use for each sample profile.
+        if self.nominal_interp == 'quadratic2c':
+            x, y = xy
+            phi = np.array([1.0, x, y, x*y, x*x+y*y])
+            return np.arange(5), phi @ self._spatial_solver
+        elif self.nominal_interp == 'spline3':
+            return np.arange(9), self._spatial_spline(xy[None, :])[0]
+        elif self.nominal_interp == 'triangle2c':
+            simplex = self._spatial_triangles.find_simplex(xy)
+            transform = self._spatial_triangles.transform[simplex]
+            barycentric = transform[:2] @ (xy - transform[2])
+            return (self._spatial_triangles.simplices[simplex],
+                    np.concatenate((barycentric, [1.0 - barycentric.sum()])))
+        else: # all bilinearN cases
+            cell_xy = xy * (self._ngrid - 1)
+            ix, iy = np.minimum(np.floor(cell_xy).astype(int), self._ngrid - 2)
+            fx, fy = cell_xy - [ix, iy]
+            ll = iy * self._ngrid + ix
+            return ((ll, ll+1, ll+self._ngrid, ll+self._ngrid+1),
+                    ((1-fx)*(1-fy), fx*(1-fy), (1-fx)*fy, fx*fy))
 
 
 class RomanOpticsPSF(PSF):

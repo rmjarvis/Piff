@@ -28,7 +28,7 @@ import fitsio
 
 from piff.util import make_flat
 from piff.roman import RomanOpticsPSF, RomanOpticalModel, RomanSCAInterp
-from piff_test_helper import timer
+from piff_test_helper import timer, CaptureLog
 
 
 def make_roman_model(**kwargs):
@@ -82,12 +82,24 @@ def test_roman_optics():
         assert psf.interp_property_names == ('sca',)
         assert psf.fit_center is True
         assert psf.model.aberration_interp == 'constant'
-        assert psf.model.nominal_interp == 'bilinear'
+        assert psf.model.nominal_interp == 'bilinear3'
         assert psf.interp.per_sca is True
         assert psf.chisq_thresh == 0.1
         assert psf.min_iter == 2
         assert psf.max_iter == 30
         np.testing.assert_allclose(psf.model.orig_prior_sigma, [0.05, 0.05, 0.05])
+
+        # Deprecated interpolation names still load, with a logged migration instruction.
+        aliases = [('bilinear', 'bilinear2'), ('five_point', 'quadratic2c')]
+        for old, new in aliases:
+            with CaptureLog() as cl:
+                legacy = piff.PSF.process({
+                    'type': 'RomanOptics',
+                    'nominal_interp': old,
+                }, logger=cl.logger)
+            assert "nominal_interp='%s' is deprecated" % old in cl.output
+            assert "Use nominal_interp='%s' instead" % new in cl.output
+            assert legacy.model.nominal_interp == new
 
         # Accept both Roman F names and GalSim's wavelength-specific names.
         for roman_name, galsim_name in [('F062', 'R062'), ('F087', 'Z087'),
@@ -142,6 +154,7 @@ def test_roman_optics():
                 'type': 'RomanOptics',
                 'chromatic': True,
                 'max_zernike': 6,
+                'nominal_interp': 'bilinear2',
             }
         )
         # If the filter_name is omitted, it infers it from the bandpass (if possible).
@@ -341,6 +354,7 @@ def test_corner_cache():
                 'type': 'RomanOptics',
                 'chromatic': False,
                 'max_zernike': 6,
+                'nominal_interp': 'bilinear2',
             }
         )
         psf.set_context(None, None, bandpass)
@@ -379,7 +393,7 @@ def test_corner_cache():
                 'type': 'RomanOptics',
                 'chromatic': False,
                 'max_zernike': 6,
-                'nominal_interp': 'five_point',
+                'nominal_interp': 'quadratic2c',
             }
         )
         psf5.set_context(None, None, bandpass)
@@ -389,58 +403,6 @@ def test_corner_cache():
         profiles5 = psf5.model._get_sample_profiles(stars5[0], params5, cache=True)
         assert len(profiles5) == 5
         assert len(psf5.model._corner_cache[5][2]) == 5
-
-
-@timer
-def test_five_point_weights():
-    """Check five-point interpolation weights for corner/center and quadratic basis terms.
-    """
-    model = make_roman_model(chromatic=False, max_zernike=6, nominal_interp='five_point')
-    sca = 7
-    size = model.sca_size
-
-    def make_star(x, y):
-        return piff.Star.makeTarget(
-            x=x,
-            y=y,
-            stamp_size=25,
-            scale=0.11,
-            properties={'sca': sca},
-        ).withFlux(1.0, (0.0, 0.0))
-
-    fp = model._get_roman_five_point_data(sca)
-    points = fp['points']
-
-    # Sampling locations used by the interpolation should have a single w=1.
-    w_ll = model._five_point_weights(make_star(points[0].x, points[0].y))
-    w_lr = model._five_point_weights(make_star(points[1].x, points[1].y))
-    w_ul = model._five_point_weights(make_star(points[2].x, points[2].y))
-    w_ur = model._five_point_weights(make_star(points[3].x, points[3].y))
-    w_c = model._five_point_weights(make_star(points[4].x, points[4].y))
-    np.testing.assert_allclose(w_ll, [1, 0, 0, 0, 0], atol=1.e-11, rtol=0.0)
-    np.testing.assert_allclose(w_lr, [0, 1, 0, 0, 0], atol=1.e-11, rtol=0.0)
-    np.testing.assert_allclose(w_ul, [0, 0, 1, 0, 0], atol=1.e-11, rtol=0.0)
-    np.testing.assert_allclose(w_ur, [0, 0, 0, 1, 0], atol=1.e-11, rtol=0.0)
-    np.testing.assert_allclose(w_c, [0, 0, 0, 0, 1], atol=1.e-11, rtol=0.0)
-
-    # Verify exact reproduction of [1, x, y, xy, x^2+y^2] basis under this interpolation.
-    sample_xy = np.array([(p.x, p.y) for p in points], dtype=float)
-
-    def basis_values(x, y):
-        return np.array([1.0, x, y, x * y, x * x + y * y], dtype=float)
-
-    sample_basis = np.array([basis_values(x, y) for x, y in sample_xy])
-    test_positions = [
-        (0.13 * size, 0.27 * size),
-        (0.82 * size, 0.39 * size),
-        (0.61 * size, 0.91 * size),
-    ]
-    for x, y in test_positions:
-        star = make_star(x, y)
-        w = np.array(model._five_point_weights(star))
-        expected = basis_values(x, y)
-        interp = w.dot(sample_basis)
-        np.testing.assert_allclose(interp, expected, atol=1.e-8, rtol=0.0)
 
 
 @timer
@@ -927,8 +889,8 @@ def test_chromatic():
 
 
 @timer
-def test_bilinear_vs_five_point():
-    """Exercise practical fit behavior and quantify bilinear vs five-point differences.
+def test_nominal_interp():
+    """Check fitting accuracy of all the interpolation schemes against direct GalSim images.
     """
     with fast_pupil_bin():
         # Make 5 stars at various points around an SCA using GalSim.
@@ -967,70 +929,64 @@ def test_bilinear_vs_five_point():
             )
             prof.drawImage(st.image, center=st.image_pos)
 
-        # Fit these stars with both models in Piff.  Bilinear and 5-point.
-        # GalSim interpolates wavelength-dependent nominal aberrations and selects a local
-        # pupil mask. Piff interpolates four or five profiles instead; these are not equivalent.
-        model_bilinear = make_roman_model(
-            chromatic=False,
-            max_zernike=6,
-            nominal_interp='bilinear',
-            aberration_prior_sigma=1.0e6,
-        )
-        model_five = make_roman_model(
-            chromatic=False,
-            max_zernike=6,
-            nominal_interp='five_point',
-            aberration_prior_sigma=1.0e6,
-        )
-        fit_bilinear = [model_bilinear.initialize(st) for st in stars]
-        fit_five = [model_five.initialize(st) for st in stars]
-        for it in range(3):
-            fit_bilinear = model_bilinear.fit_many(fit_bilinear)
-            fit_five = model_five.fit_many(fit_five)
-            print(f'iter {it+1} bilinear fit[0] = ', fit_bilinear[0].fit.params)
-            print(f'iter {it+1} five-point fit[0] = ', fit_five[0].fit.params)
-            print(
-                f'iter {it+1} chisq (bilinear, five-point) = ',
-                sum(st.fit.chisq for st in fit_bilinear),
-                sum(st.fit.chisq for st in fit_five),
-            )
-
-        # Compare the results.
-        chisq_bilinear = sum(st.fit.chisq for st in fit_bilinear)
-        chisq_five = sum(st.fit.chisq for st in fit_five)
-        params_bilinear = fit_bilinear[0].fit.params
-        params_five = fit_five[0].fit.params
-        print('bilinear chisq = ', chisq_bilinear)
-        print('five-point chisq = ', chisq_five)
-        print('final bilinear fit[0] = ', params_bilinear)
-        print('final five-point fit[0] = ', params_five)
+        # Draw stars with GalSim's direct drawing, and the fit them with each
+        # interpolation option.
+        # Allow more relative L2 error for the coarser approximations.
+        tolerances = [
+            # These are empirical values. I chose the lowest last digit that passes.
+            # The point is really that the accuracy improves for the ones with more samples.
+            ('bilinear2', 0.007),
+            ('triangle2c', 0.005),
+            ('quadratic2c', 0.005),
+            ('bilinear3', 0.004),
+            ('spline3', 0.004),
+            ('bilinear5', 0.002),
+            ('direct', 1.e-5),
+        ]
         print('truth params = ', truth_params)
-
-        # With direct GalSim truth generation, both nominal interpolation options should converge
-        # to reasonable fits, but neither is expected to recover truth_params exactly
-        # for the reason mentioned above.  (Profile interpolation != aberration interpolation.)
-        np.testing.assert_allclose(params_bilinear, truth_params, atol=1.5e-3)
-        np.testing.assert_allclose(params_five, truth_params, atol=4.e-3)
-        assert chisq_bilinear < 2.0e-5
-        assert chisq_five < 1.0e-5
-
-        # The center sample improves the fit, and both approximations reproduce these
-        # direct GalSim images to within 1% in relative L2 norm and peak residual.
-        assert chisq_five < chisq_bilinear
-        for model, fitted_stars in [(model_bilinear, fit_bilinear), (model_five, fit_five)]:
+        for method, l2_tol in tolerances:
+            psf = piff.PSF.process({
+                'type': 'RomanOptics',
+                'chromatic': False,
+                'max_zernike': 6,
+                'nominal_interp': method,
+                'aberration_prior_sigma': None,
+            })
+            psf.set_context({sca: galsim.PixelScale(0.11)}, None,
+                            galsim.roman.getBandpass(filt))
+            model = psf.model
+            fitted_stars = [model.initialize(star) for star in stars]
+            niter = 3 if method == 'direct' else 1
+            for _ in range(niter):
+                fitted_stars = model.fit_many(fitted_stars)
+            print(method, 'fit = ', fitted_stars[0].fit.params)
+            print(method, 'chisq = ', sum(star.fit.chisq for star in fitted_stars))
+            if method == 'direct':
+                np.testing.assert_allclose(
+                    fitted_stars[0].fit.params, truth_params, atol=1.e-6, rtol=0.0)
             for star in fitted_stars:
                 image = model.draw(star).image.array
                 diff = image - star.image.array
-                assert np.linalg.norm(diff) / np.linalg.norm(star.image.array) < 0.01
+                frac_l2 = np.linalg.norm(diff) / np.linalg.norm(star.image.array)
+                print(method, 'relative L2 error = ', frac_l2)
+                assert frac_l2 < l2_tol, method
                 assert np.max(np.abs(diff)) / np.max(np.abs(star.image.array)) < 0.01
 
-        # Quantify direct model-image difference at the same position and params.
-        sample = make_star(0.63 * size, 0.37 * size)
-        image_b = model_bilinear.draw(model_bilinear.initialize(sample)).image.array
-        image_f = model_five.draw(model_five.initialize(sample)).image.array
-        mean_abs_diff = np.mean(np.abs(image_b - image_f))
-        print('mean abs image difference = ', mean_abs_diff)
-        assert mean_abs_diff > 1.e-6
+            # Saving and reloading each interpolation choice preserves its fitted predictions.
+            psf.interp.set_sca_solution({sca: fitted_stars[0].fit.params})
+            path = os.path.join('output', 'roman_nominal_interp_%s.piff' % method)
+            psf.write(path)
+            restored = piff.read(path)
+            # Compare the last fitted star against the image already drawn above.
+            actual = restored.drawStar(star).image.array
+            np.testing.assert_allclose(actual, image, atol=1.e-8, rtol=0.0)
+
+            # Every interpolated PSF agrees with the edge profile just beyond the detector.
+            if method != 'direct':
+                edge = make_star(size, 0.37 * size)
+                outside = make_star(size + 20, 0.37 * size)
+                params = fitted_stars[0].fit.params
+                assert model.getProfile(params, star=outside) == model.getProfile(params, star=edge)
 
 
 @timer
@@ -1267,6 +1223,7 @@ def test_optics_convert_funcs():
                 'type': 'RomanOptics',
                 'chromatic': False,
                 'max_zernike': 6,
+                'nominal_interp': 'bilinear2',
                 'aberration_prior_sigma': 1.0e6,
             }
         )
@@ -1569,14 +1526,13 @@ def test_pixelgrid_sum_io():
 if __name__ == '__main__':
     test_roman_optics()
     test_corner_cache()
-    test_five_point_weights()
     test_fit()
     test_aberration_prior()
     test_linear_prior_io()
     test_fit_many()
     test_fit_many_nproc()
     test_chromatic()
-    test_bilinear_vs_five_point()
+    test_nominal_interp()
     test_fit_linear()
     test_fit_linear_gradient()
     test_fit_linear_nproc()
