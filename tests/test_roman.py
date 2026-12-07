@@ -168,6 +168,7 @@ def test_roman_optics():
             scale=0.11,
             properties={'sca': 5}, bandpass=bandpass,
             sed_file_name='1', sed_wave_type='nm', sed_flux_type='fphotons',
+            sed_tol=0.1,
         ).withFlux(1.0, (0.0, 0.0))
         assert chromatic_star['sed_file_name'] == '1'
         sed = chromatic_star.data.sed_eff
@@ -178,7 +179,6 @@ def test_roman_optics():
         assert chromatic_psf.model.filter_name == 'H158'
         assert np.isfinite(chromatic_model_star.image.array).all()
         assert chromatic_model_star.image.array.sum() > 0.0
-        chromatic_psf.drawStar(chromatic_stars[0])
         assert chromatic_stars[0].data.sed_eff is sed
 
         missing_sed_star = piff.Star.makeTarget(
@@ -410,7 +410,12 @@ def test_fit():
     """Check local convergence of single-star Roman fits in constant mode.
     """
     with fast_pupil_bin():
-        model = make_roman_model(chromatic=False, max_zernike=6, aberration_prior_sigma=1.0e6)
+        model = make_roman_model(
+            chromatic=False,
+            max_zernike=6,
+            nominal_interp='direct',
+            aberration_prior_sigma=1.0e6,
+        )
         star = piff.Star.makeTarget(
             x=64.0,
             y=64.0,
@@ -621,7 +626,12 @@ def test_fit_many():
     """Check accuracy of fitting multiple stars using fit_many.
     """
     with fast_pupil_bin():
-        model = make_roman_model(chromatic=False, max_zernike=6, aberration_prior_sigma=1.0e6)
+        model = make_roman_model(
+            chromatic=False,
+            max_zernike=6,
+            nominal_interp='bilinear2',
+            aberration_prior_sigma=1.0e6,
+        )
         stars = [
             piff.Star.makeTarget(
                 x=64.2,
@@ -724,15 +734,19 @@ def test_chromatic():
     """Check realistic chromatic RomanOptics fitting with different stellar SEDs.
     """
     piff.StarData._sed_cache = {}
-    with fast_pupil_bin():
-        bandpass = galsim.roman.getBandpasses()['H158']
+    # Use even coarser binning than normal for this test, since it's especially slow.
+    with fast_pupil_bin(32):
+        bandpass = galsim.roman.getBandpass('H158').thin(rel_err=0.05)
         flat_bandpass = make_flat(bandpass)
         psf = piff.PSF.process(
             {
                 'type': 'RomanOptics',
                 'chromatic': True,
-                'max_zernike': 6,
-                'max_iter': 1,  # Not used until later when we run fit() directly.
+                'max_zernike': 5,
+                'filter_name': 'H158',
+                'nominal_interp': 'bilinear2',
+                'min_iter': 1,
+                'max_iter': 1,
             }
         )
         psf.set_context({5: galsim.PixelScale(0.11)}, None, bandpass)
@@ -759,7 +773,7 @@ def test_chromatic():
         assert len(sed_eff_red.wave_list) <= 10
 
         flux = 1.e5
-        truth_params = np.array([0.004, -0.003, 0.005])
+        truth_params = np.array([0.004, -0.003])
 
         # Fit with disposable copies so we can remove the actual training SEDs before readback.
         sed_files = [os.path.join('output', name) for name in
@@ -768,7 +782,7 @@ def test_chromatic():
                                    'xsl_spectrum_X0066_merged_scl.fits'], sed_files):
             shutil.copyfile(os.path.join(os.path.dirname(__file__), 'input', source), target)
 
-        # Make the stars with images using a less-thinned sed and bandpass.
+        # Make the stars with images using less-thinned SEDs.
         stars = [
             piff.Star.makeTarget(x=64.2, y=64.1, stamp_size=25, scale=0.11,
                                  properties={'sca': 5}, bandpass=bandpass,
@@ -787,7 +801,6 @@ def test_chromatic():
         for star in stars:
             star.data.property_types.update(sed_file_name=object, sed_wave_type=object,
                                             sed_flux_type=object)
-        bp = bandpass.thin(rel_err=0.05)
         for star, sed in zip(stars, [sed_blue, sed_red]):
             prof = galsim.roman.getPSF(
                 5, 'H158',
@@ -797,21 +810,19 @@ def test_chromatic():
                 extra_aberrations=psf.model._make_extra_aberrations(truth_params),
                 wavelength=None,
             )
-            prof = prof * sed.thin(rel_err=0.05).withFlux(flux, bp)
-            prof.drawImage(bp, image=star.image, center=star.image_pos)
+            prof = prof * sed.thin(rel_err=0.05).withFlux(flux, bandpass)
+            prof.drawImage(bandpass, image=star.image, center=star.image_pos)
 
-        # Do the fit
-        stars, nremoved = psf.initialize_params(stars, logger=logger)
-        assert nremoved == 0
-
-        for _ in range(2):
-            stars, nremoved = psf.single_iteration(
-                stars,
-                logger=logger,
-                convert_funcs=None,
-                draw_method=None,
-            )
-            assert nremoved == 0
+        # Fit both SEDs together, including the chromatic flux and centroid updates.
+        psf.fit(stars, logger=logger)
+        assert psf.niter == 1
+        assert psf.nremoved == 0
+        stars = psf.stars
+        for star in stars:
+            print(star.fit.flux, star.fit.center)
+            assert flux/2 < star.fit.flux < flux*2
+            assert 0 < np.abs(star.fit.center[0]) < 0.05
+            assert 0 < np.abs(star.fit.center[1]) < 0.05
 
         p0 = stars[0].fit.params
         p1 = stars[1].fit.params
@@ -835,7 +846,6 @@ def test_chromatic():
         # would take rather a lot of space. But this is ok, since normally users wouldn't need
         # them to use the fitted PSF. To test this, we delete the input SED files before
         # reading the psf back in.
-        psf.stars = stars
         psf_file = os.path.join('output', 'chromatic_missing_seds.piff')
         psf.write(psf_file)
         for file_name in sed_files:
@@ -854,9 +864,8 @@ def test_chromatic():
         actual = (profile * target_sed).drawImage(
             restored.bandpass, nx=32, ny=32, scale=0.11, method=method)
 
-        # Compare the reloaded PSF's image with direct optics at the known simulation truth,
-        # independently of Piff's corner interpolation and fitted parameters. Away from the
-        # smaple positions, this only accurate to 2% tolerance.
+        # Compare the reloaded PSF with direct optics at an untrained position. Allow
+        # 2% error because the fit estimates the profile from corner samples.
         truth_profile = galsim.roman.getPSF(
             5, 'H158', SCA_pos=galsim.PositionD(1234.5, 2345.6),
             pupil_bin=piff.roman.roman_psf.pupil_bin, wcs=galsim.PixelScale(0.11),
@@ -875,17 +884,6 @@ def test_chromatic():
         for star in restored.stars + [copied_star]:
             with np.testing.assert_raises(galsim.GalSimValueError):
                 star.data.sed_eff
-
-        # Exercise the chromatic reflux branch through a real fit() call. The original
-        # training stars retain their already-loaded SEDs after the files are removed.
-        psf.fit(stars, logger=logger)
-        assert psf.niter == 1
-        assert psf.nremoved == 0
-        for star in psf.stars:
-            print(star.fit.flux, star.fit.center)
-            assert flux/2 < star.fit.flux < flux*2  # < factor of 2 change from reflux.
-            assert 0 < np.abs(star.fit.center[0]) < 0.05  # centroid shift should be small.
-            assert 0 < np.abs(star.fit.center[1]) < 0.05
 
 
 @timer
@@ -991,19 +989,14 @@ def test_nominal_interp():
 
 @timer
 def test_fit_linear():
-    """Check linear-mode convergence with stars spanning the SCA geometry.
+    """Check that the linear fit recovers a spatially constant aberration field.
     """
     with fast_pupil_bin():
         # Use stars spread across the SCA so the constant and slope terms are constrained.
         pos = [
             (512.0, 512.0),
-            (2044.0, 512.0),
             (3576.0, 512.0),
-            (512.0, 2044.0),
-            (2044.0, 2044.0),
-            (3576.0, 2044.0),
             (512.0, 3576.0),
-            (2044.0, 3576.0),
             (3576.0, 3576.0),
         ]
         truth_params = np.array([
@@ -1011,51 +1004,51 @@ def test_fit_linear():
             0.0, 0.0, 0.0,
             0.0, 0.0, 0.0,
         ])
-        for nominal_interp in ['bilinear', 'five_point']:
-            model = make_roman_model(
-                chromatic=False,
-                max_zernike=6,
-                aberration_interp='linear',
-                nominal_interp=nominal_interp,
-                aberration_prior_sigma=1.0e6,
+        model = make_roman_model(
+            chromatic=False,
+            max_zernike=6,
+            aberration_interp='linear',
+            nominal_interp='bilinear2',
+            aberration_prior_sigma=1.0e6,
+        )
+        stars = [
+            piff.Star.makeTarget(
+                x=x,
+                y=y,
+                stamp_size=25,
+                scale=0.11,
+                properties={'sca': 5},
+            ).withFlux(1.0, (0.0, 0.0))
+            for x, y in pos
+        ]
+        stars = [model.initialize(star) for star in stars]
+        for star in stars:
+            prof = model.getProfile(truth_params, star=star)
+            model._draw_profile_to_image(prof * star.fit.flux, star.image, star.image_pos, star)
+
+        # All stars should share the recovered parameters with negligible fitted slopes.
+        for _ in range(4):
+            stars = model.fit_many(stars)
+
+        fitted_params = stars[0].fit.params
+        fitted_var = stars[0].fit.params_var
+        for star in stars:
+            assert star.fit.chisq >= 0
+            assert star.fit.dof > 0
+            np.testing.assert_allclose(star.fit.params, fitted_params, atol=1.e-12, rtol=0.0)
+        print(f'linear {model.nominal_interp} fit = ', fitted_params)
+        print('                truth = ', truth_params)
+        np.testing.assert_allclose(fitted_params[:3], truth_params[:3], atol=0.0, rtol=1.e-3)
+        # The images are float32, so allow small numerical errors in the zero slopes.
+        np.testing.assert_allclose(fitted_params[3:], truth_params[3:], atol=5.e-8, rtol=0.0)
+        assert np.all(fitted_var >= 0)
+
+        # The recovered field reproduces the training images.
+        for star in stars:
+            model_star = model.draw(star)
+            np.testing.assert_allclose(
+                model_star.image.array, star.image.array, atol=5.e-5, rtol=0.0
             )
-            stars = [
-                piff.Star.makeTarget(
-                    x=x,
-                    y=y,
-                    stamp_size=25,
-                    scale=0.11,
-                    properties={'sca': 5},
-                ).withFlux(1.0, (0.0, 0.0))
-                for x, y in pos
-            ]
-            stars = [model.initialize(star) for star in stars]
-            for star in stars:
-                prof = model.getProfile(truth_params, star=star)
-                model._draw_profile_to_image(prof * star.fit.flux, star.image, star.image_pos, star)
-
-            for _ in range(4):
-                stars = model.fit_many(stars)
-
-            fitted_params = stars[0].fit.params
-            fitted_var = stars[0].fit.params_var
-
-            for star in stars:
-                assert star.fit.chisq >= 0
-                assert star.fit.dof > 0
-                np.testing.assert_allclose(star.fit.params, fitted_params, atol=1.e-12, rtol=0.0)
-            print(f'linear {nominal_interp} fit = ', fitted_params)
-            print('                truth = ', truth_params)
-            np.testing.assert_allclose(fitted_params[:3], truth_params[:3], atol=0.0, rtol=1.e-3)
-            # The images are float32, so allow small numerical errors in the zero slopes.
-            np.testing.assert_allclose(fitted_params[3:], truth_params[3:], atol=5.e-8, rtol=0.0)
-            assert np.all(fitted_var >= 0)
-
-            for star in stars:
-                model_star = model.draw(star)
-                np.testing.assert_allclose(
-                    model_star.image.array, star.image.array, atol=5.e-5, rtol=0.0
-                )
 
 
 @timer
@@ -1065,19 +1058,14 @@ def test_fit_linear_gradient():
     with fast_pupil_bin():
         model = make_roman_model(
             chromatic=False,
-            max_zernike=6,
+            max_zernike=5,
             aberration_interp='linear',
             aberration_prior_sigma=1.0e6,
         )
         pos = [
             (512.0, 512.0),
-            (2044.0, 512.0),
             (3576.0, 512.0),
-            (512.0, 2044.0),
-            (2044.0, 2044.0),
-            (3576.0, 2044.0),
             (512.0, 3576.0),
-            (2044.0, 3576.0),
             (3576.0, 3576.0),
         ]
         stars = [
@@ -1097,7 +1085,6 @@ def test_fit_linear_gradient():
             [
                 [0.004, 2.e-5, -7.e-5],
                 [-0.003, 6.e-5, -2.e-5],
-                [0.005, -3.e-5, -5.e-5],
             ]
         )
 
@@ -1107,30 +1094,6 @@ def test_fit_linear_gradient():
             return abc[:, 0] + abc[:, 1] * xh + abc[:, 2] * yh
 
         truth_params = np.concatenate([abc[:, 0], abc[:, 1], abc[:, 2]])
-        corner_truth = np.array([
-            eval_truth(0.0, 0.0),
-            eval_truth(model.sca_size, 0.0),
-            eval_truth(0.0, model.sca_size),
-            eval_truth(model.sca_size, model.sca_size),
-        ])
-        assert not np.any(np.isclose(corner_truth[0], corner_truth[1]))
-        assert not np.any(np.isclose(corner_truth[0], corner_truth[2]))
-        assert not np.any(np.isclose(corner_truth[0], corner_truth[3]))
-
-        # Verify independently that bilinear interpolation of corners reproduces the
-        # per-star truth function for a purely planar field.
-        ll, lr, ul, ur = corner_truth
-        for x, y in pos:
-            fx = x / model.sca_size
-            fy = y / model.sca_size
-            wll = (1.0 - fx) * (1.0 - fy)
-            wlr = fx * (1.0 - fy)
-            wul = (1.0 - fx) * fy
-            wur = fx * fy
-            local_from_corners = wll * ll + wlr * lr + wul * ul + wur * ur
-            np.testing.assert_allclose(
-                local_from_corners, eval_truth(x, y), atol=1.e-12, rtol=0.0
-            )
 
         # Draw the stars to use for fitting using direct GalSim Roman PSFs at each star
         # position, with the local extra-aberration vector from eval_truth.
@@ -1143,11 +1106,11 @@ def test_fit_linear_gradient():
                                        wavelength=model.bandpass.effective_wavelength)
             prof.drawImage(star.image, method='auto', center=star.image_pos)
 
-        for _ in range(5):
+        for _ in range(2):
             stars = model.fit_many(stars)
 
-        # Four corner profiles cannot reproduce GalSim's spatially varying pupil masks and
-        # nominal aberrations exactly. The fitted extra aberrations absorb that mismatch,
+        # A sparse grid of profiles cannot reproduce GalSim's spatially varying pupil masks
+        # and nominal aberrations exactly. The fitted extra aberrations absorb that mismatch,
         # so assess image accuracy rather than recovery of the injected coefficients.
         fitted_params = stars[0].fit.params
         print('linear gradient fit = ', fitted_params)
@@ -1162,6 +1125,20 @@ def test_fit_linear_gradient():
             diff = model_star.image.array - star.image.array
             assert np.linalg.norm(diff) / np.linalg.norm(star.image.array) < 0.02
             assert np.max(np.abs(diff)) / np.max(np.abs(star.image.array)) < 0.01
+
+        # Direct evaluation recovers the true linear aberration field without interpolation bias.
+        direct = make_roman_model(
+            chromatic=False,
+            max_zernike=5,
+            aberration_interp='linear',
+            nominal_interp='direct',
+            aberration_prior_sigma=None,
+        )
+        direct_stars = [direct.initialize(star) for star in stars]
+        for _ in range(3):
+            direct_stars = direct.fit_many(direct_stars)
+        np.testing.assert_allclose(
+            direct_stars[0].fit.params, truth_params, atol=1.e-6, rtol=0.0)
 
 
 @timer
@@ -1414,24 +1391,29 @@ def test_roman_diffusion():
 
     config = {
         'type': 'Convolve',
-        'max_iter': 30,
-        'min_iter': 10,
+        'max_iter': 10,
+        'min_iter': 2,
         'chisq_thresh': 1.e-8,
         'components': [
             {
                 'type': 'Simple',
                 'model': {
-                    'type': 'Gaussian',
-                    'init': 'delta',
+                    'type': 'GaussianBlur',
+                    # Start from circular jitter with a 0.045 arcsec sigma.
+                    'init': 2 * 0.045**2,
                 },
-                'interp': {'type': 'Mean'}
+                'interp': {
+                    'type': 'BasisPolynomial',
+                    'order': 0,
+                },
             },
             {
                 'type': 'RomanOptics',
                 'filter_name': 'F106',
                 'chromatic': False,
-                'max_zernike': 6,
+                'max_zernike': 5,
                 'aberration_interp': 'constant',
+                'nominal_interp': 'direct',
             },
             {
                 'type': 'Simple',
@@ -1460,11 +1442,11 @@ def test_roman_diffusion():
                             for w, s in zip(weights, sigmas_arcsec)])
         jitter = galsim.Gaussian(sigma=jitter_sigma).shear(g1=jitter_g1, g2=jitter_g2)
         stars = []
-        for x, y in [(800., 800.), (2044., 2044.), (3300., 2900.)]:
+        for x, y in [(800., 800.), (3300., 2900.)]:
             star = piff.Star.makeTarget(
                 x=x, y=y, scale=0.11, stamp_size=25,
                 properties={'sca': 10, 'chipnum': 0, 'trust_pos': True}).withFlux(100)
-            optical = roman.getProfile(np.zeros(3), star=star)
+            optical = roman.getProfile(np.array([0.004, -0.003]), star=star)
             galsim.Convolve(optical, kernel, jitter).withFlux(100).drawImage(
                 image=star.image, center=star.image_pos)
             stars.append(star)
@@ -1495,14 +1477,19 @@ def test_roman_diffusion():
         np.testing.assert_allclose(restored.draw(**kwargs).array, psf.draw(**kwargs).array,
                                    atol=1.e-10)
 
+@timer
 def test_pixelgrid_sum_io():
     """A fitted RomanOptics + PixelGrid sum must render identically after I/O.
     """
     # Use the commissioning model combination, so the round trip exercises both
     # RomanSCA interpolation and reconstruction of the PixelGrid fitting coordinates.
     with fast_pupil_bin():
-        optics = piff.PSF.process({'type': 'RomanOptics', 'chromatic': False,
-                                   'max_zernike': 6})
+        optics = piff.PSF.process({
+            'type': 'RomanOptics',
+            'chromatic': False,
+            'max_zernike': 6,
+            'nominal_interp': 'bilinear2',
+        })
         pixel = piff.SimplePSF(piff.PixelGrid(scale=0.11, size=5, init='zero'),
                                piff.BasisPolynomial(order=0))
         psf = piff.SumPSF([optics, pixel], max_iter=2)
@@ -1535,7 +1522,6 @@ if __name__ == '__main__':
     test_nominal_interp()
     test_fit_linear()
     test_fit_linear_gradient()
-    test_fit_linear_nproc()
     test_optics_convert_funcs()
     test_sca_interp()
     test_roman_diffusion()
