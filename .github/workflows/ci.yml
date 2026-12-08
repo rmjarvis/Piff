@@ -79,7 +79,7 @@ jobs:
                 ls $FFTW_DIR
 
             - name: Install libfftw, etc. on MacOS
-              if: matrix.os == 'macos-13'
+              if: matrix.os == 'macos-latest'
               run: |
                 echo ${{ matrix.os }}
                 brew update || true
@@ -106,7 +106,9 @@ jobs:
 
                 # The prefix is required for recent MacOS, because of System Integrity Protection.
                 # It's not necessary on Linux, but is harmless enough.
-                FFTW_DIR=$FFTW_DIR pip install -U galsim
+                # Use the Cycle 10 branch until the changes are in a tagged GalSim release.
+                FFTW_DIR=$FFTW_DIR pip install -U \
+                    'galsim[roman] @ git+https://github.com/GalSim-developers/GalSim.git@roman_cycle10'
 
                 # Standard dependencies
                 pip install -U -r requirements.txt
@@ -116,6 +118,29 @@ jobs:
 
                 # ngmix isn't on pypi
                 pip install -U numba git+https://github.com/esheldon/ngmix.git
+
+            - name: Restore GalSim Roman reference data from the cache if present
+              id: roman-cache
+              uses: actions/cache/restore@v4
+              with:
+                path: ~/galsim-roman-data
+                # The current data version is only known after running the downloader.
+                key: galsim-roman-data-latest
+                restore-keys: galsim-roman-data-
+
+            - name: Install GalSim Roman reference data
+              id: roman-data
+              run: |
+                galsim_download_roman -q -d "$HOME/galsim-roman-data"
+                version_hash=$(shasum -a 256 < "$HOME/galsim-roman-data/version.txt")
+                printf 'cache-key=galsim-roman-data-%s\n' "${version_hash%% *}" >> "$GITHUB_OUTPUT"
+
+            - name: Save GalSim Roman reference data if it changed
+              if: steps.roman-cache.outputs.cache-matched-key != steps.roman-data.outputs.cache-key
+              uses: actions/cache/save@v4
+              with:
+                path: ~/galsim-roman-data
+                key: ${{ steps.roman-data.outputs.cache-key }}
 
             - name: Install Jax
               if: matrix.py == 3.9 || matrix.py == 3.10 || matrix.py == 3.11 || matrix.py == 3.12
