@@ -447,8 +447,10 @@ class PSF(object):
             stars, iter_nremoved = self.single_iteration(stars, logger, convert_funcs, draw_method)
 
             # Update estimated poisson noise
-            # (addPoisson does nothing for stars without a gain.)
-            if any(s.data.properties.get('gain', None) is not None for s in stars):
+            # (addPoisson does nothing for stars without a gain or gain_image.)
+            if any(getattr(s.data, 'gain_image', None) is not None or
+                   s.data.properties.get('gain') is not None
+                   for s in stars):
                 signals = self.drawStarList(stars)
                 stars = [s.addPoisson(signal) for s, signal in zip(stars, signals)]
 
