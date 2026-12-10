@@ -382,7 +382,10 @@ class PSF(object):
             logger.debug("             Looking for outliers")
             nremoved = 0
             for outliers in self.outliers:
-                stars, removed = outliers.removeOutliers(stars, logger=logger)
+                if outliers.needs_psf:
+                    stars, removed = outliers.removeOutliers(stars, logger=logger, psf=self)
+                else:
+                    stars, removed = outliers.removeOutliers(stars, logger=logger)
                 nremoved += removed
             if nremoved == 0:
                 logger.debug("             No outliers found")
@@ -444,7 +447,7 @@ class PSF(object):
             stars, iter_nremoved = self.single_iteration(stars, logger, convert_funcs, draw_method)
 
             # Update estimated poisson noise
-            # (addPoisson is a no-op for stars without a gain, so don't bother drawing then.)
+            # (addPoisson does nothing for stars without a gain.)
             if any(s.data.properties.get('gain', None) is not None for s in stars):
                 signals = self.drawStarList(stars)
                 stars = [s.addPoisson(signal) for s, signal in zip(stars, signals)]
@@ -490,9 +493,8 @@ class PSF(object):
         self._release_design_caches()
 
     def _release_design_caches(self):
-        """Drop the per-star design caches (cf. PixelGrid cache_design) from self.stars.
-
-        They are only useful during the fit and can be large (several MB per star).
+        """Drop the per-star design caches (cf. PixelGridDesignCache), which are only
+        needed during the fit.
         """
         for star in self.stars:
             if getattr(star.fit, 'design_cache', None) is not None:

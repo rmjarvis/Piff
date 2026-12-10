@@ -1415,8 +1415,8 @@ class StarFit(object):
         self.b = b
         self.chisq = chisq
         self.dof = dof
-        # Optional cached quadratic form of the chisq (cf. PixelGrid.chisq with
-        # cache_design=True).  When present and A is None, alpha and beta are computed from it.
+        # Optional cached quadratic form of the chisq (cf. PixelGridDesignCache).  When A is
+        # None, alpha and beta are computed from it.
         self.design_cache = design_cache
 
     @property
@@ -1432,8 +1432,8 @@ class StarFit(object):
         return self.A.T.dot(self.b)
 
     def __getstate__(self):
-        # The design cache is a (large) derived quantity that is rebuilt on demand.
-        # Don't pickle it or carry it through deepcopy.
+        # The design cache is only needed during a fit and is rebuilt on demand: don't pickle
+        # or deepcopy it.
         d = self.__dict__.copy()
         d['design_cache'] = None
         return d
@@ -1528,15 +1528,13 @@ class StarFit(object):
             return self.params_var
 
     def copy(self):
-        # The design matrix A and vector b can be large (npix x nparams).  They are never
-        # modified in place once attached to a StarFit, so share them between copies rather
-        # than deep copying them.  Everything else (params, params_var, ...) is deep copied,
-        # since e.g. updateParams and PixelGrid.normalize modify params in place.
+        # A, b (npix x nparams) and the design cache are never modified in place, so copies
+        # share them.  params and params_var are modified in place (e.g. by updateParams and
+        # PixelGrid.normalize), so they are deep copied.
         ret = copy.copy(self)
         ret.params = copy.deepcopy(self.params)
         ret.params_var = copy.deepcopy(self.params_var)
-        # copy.copy goes through __getstate__, which drops the design cache.  Copies share it
-        # (it is flux-independent and never modified in place), like A and b.
+        # (copy.copy goes through __getstate__, which drops the design cache.)
         ret.design_cache = self.design_cache
         return ret
 

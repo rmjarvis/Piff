@@ -33,6 +33,9 @@ class Outliers(object):
     # The values in this dict will be the Outliers sub-classes.
     valid_outliers_types = {}
 
+    # Set to True in a subclass whose removeOutliers needs the current PSF model (psf=...).
+    needs_psf = False
+
     @classmethod
     def process(cls, config, base=None, logger=None):
         """Parse the outliers field of the config dict.
@@ -221,12 +224,10 @@ class MADOutliers(Outliers):
     r < m - nsigma * sigma_mad).
 
     Unlike :class:`ChisqOutliers`, this does not assume that each star's chisq follows a
-    chisq distribution with its number of degrees of freedom.  It only compares stars with
-    each other, so it is insensitive to a global misestimate of the pixel noise or to model
-    misfit that is common to all stars.  It is also much less sensitive to per-star rescaling
-    of the weights (e.g. an SNR cap or "error floor" applied to bright stars), which makes the
-    chisq of different stars mean different things and can drive :class:`ChisqOutliers` to
-    reject most of the stars whose weights were not rescaled.
+    chisq distribution with its number of degrees of freedom; it only compares stars with
+    each other.  It is therefore insensitive to a global misestimate of the pixel noise, and
+    much less sensitive to a per-star rescaling of the weights (e.g. an SNR cap on bright
+    stars).
 
     The user can specify the threshold in one of two ways.
 
@@ -340,6 +341,191 @@ class MADOutliers(Outliers):
 
         logger.debug("chisq/dof = %s", rchisq[new_flags])
         logger.debug("flux = %s", [s.flux for s, f in zip(stars, new_flags) if f])
+
+        return stars, nremoved
+
+
+class SizeMagOutliers(Outliers):
+    """An Outliers handler that rejects stars whose size is an outlier with respect to the PSF
+    model at the same magnitude.
+
+    For each star the statistic is the size ratio
+
+        R = T_star / T_psf,     T = 2 sigma_hsm^2,
+
+    where sigma_hsm is the HSM adaptive-moment size of the star image (T_star, measured once and
+    cached) and of the current PSF model drawn at the star's position, flux and centroid (T_psf).
+    The magnitude is m = -2.5 log10(flux).
+
+    The stars being fit (not flagged, not reserve) are sorted by magnitude and split into
+    equal-count bins of at least ``min_per_bin`` stars.  In each bin, the median of R and the
+    MAD scaled to a Gaussian sigma (1.4826 MAD) are computed and placed at the median magnitude
+    of the bin; they are linearly interpolated (and kept constant beyond the first and last
+    bins) to each star's magnitude.  Stars with
+
+        |R - median(m)| > nsigma * sigma(m)
+
+    are flagged (only R above the envelope if ``upper_only`` is True).  This is the
+    size-magnitude envelope of Rubin technical note RTN-126, computed per fit.  It catches stars
+    that are larger than the PSF (unresolved galaxies, binaries, blends), which the chisq of the
+    fit barely distinguishes from single stars.
+
+    The handler needs the current PSF model, so `PSF.remove_outliers` passes it as ``psf``.
+    It flags reserve stars against the same envelope, like `MADOutliers`.
+
+    :param nsigma:      The number of (MAD-scaled) sigmas defining the envelope. [default: 3]
+    :param min_per_bin: The minimum number of stars per magnitude bin. [default: 30]
+    :param max_remove:  The maximum number of outliers to remove on each iteration.  If this
+                        is a float < 1.0, then this is interpreted as a maximum fraction of
+                        stars to remove. [default: None]
+    :param upper_only:  Whether to only reject stars that are larger than the PSF. [default: False]
+    :param logger:      A logger object for logging debug info. [default: None]
+    """
+    _type_name = 'SizeMag'
+    needs_psf = True
+
+    # The ratio between the standard deviation and the MAD of a Gaussian distribution.
+    _mad_to_sigma = 1.4826
+
+    def __init__(self, nsigma=3., min_per_bin=30, max_remove=None, upper_only=False, logger=None):
+        if nsigma <= 0:
+            raise ValueError("nsigma must be > 0")
+        if min_per_bin < 3:
+            raise ValueError("min_per_bin must be >= 3")
+        self.nsigma = float(nsigma)
+        self.min_per_bin = int(min_per_bin)
+        self.max_remove = max_remove
+        self.upper_only = bool(upper_only)
+
+        self.kwargs = {
+            'nsigma' : self.nsigma,
+            'min_per_bin' : self.min_per_bin,
+            'max_remove' : max_remove,
+            'upper_only' : self.upper_only,
+        }
+
+    @staticmethod
+    def _hsm_T(sigma):
+        return 2. * sigma**2
+
+    @classmethod
+    def _star_T(cls, star):
+        # The data image does not change during the fit, but the Star objects are recreated
+        # at each iteration, so cache T_star on the (shared) StarData.
+        data = star.data
+        T = getattr(data, '_sizemag_T', None)
+        if T is None:
+            flux, cenu, cenv, sigma, g1, g2, flag = star.hsm
+            T = cls._hsm_T(sigma) if flag == 0 else np.nan
+            data._sizemag_T = T
+        return T
+
+    @classmethod
+    def _psf_T(cls, star, psf):
+        try:
+            model = psf.drawStar(star)
+            flux, cenu, cenv, sigma, g1, g2, flag = model.run_hsm()
+        except Exception:
+            return np.nan
+        return cls._hsm_T(sigma) if flag == 0 else np.nan
+
+    def envelope(self, mag, ratio, use):
+        """Return the median and sigma of the ratio interpolated at each magnitude.
+
+        :param mag:     The magnitude of each star.
+        :param ratio:   The size ratio R of each star.
+        :param use:     Which stars define the envelope.
+
+        :returns: med, sig      Arrays with the same length as mag.
+        """
+        ok = use & np.isfinite(mag) & np.isfinite(ratio)
+        m = mag[ok]
+        r = ratio[ok]
+        order = np.argsort(m)
+        m = m[order]
+        r = r[order]
+        nbins = max(1, len(m) // self.min_per_bin)
+        mbin = []
+        medbin = []
+        sigbin = []
+        for idx in np.array_split(np.arange(len(m)), nbins):
+            med = np.median(r[idx])
+            mbin.append(np.median(m[idx]))
+            medbin.append(med)
+            sigbin.append(self._mad_to_sigma * np.median(np.abs(r[idx] - med)))
+        med = np.interp(mag, mbin, medbin)
+        sig = np.interp(mag, mbin, sigbin)
+        return med, sig
+
+    def removeOutliers(self, stars, logger=None, psf=None):
+        """Remove outliers from a list of stars based on their size relative to the PSF.
+
+        :param stars:       A list of Star instances
+        :param logger:      A logger object for logging debug info. [default: None]
+        :param psf:         The current PSF model, used to draw the model of each star.
+
+        :returns: stars, nremoved   A new list of stars with outliers flagged, and how many outliers
+                                    were flagged.
+        """
+        from .config import LoggerWrapper
+        logger = LoggerWrapper(logger)
+        if psf is None:
+            raise TypeError("SizeMagOutliers needs the current psf model")
+
+        is_flagged = np.array([s.is_flagged for s in stars], dtype=bool)
+        is_reserve = np.array([s.is_reserve for s in stars], dtype=bool)
+        use = ~is_flagged & ~is_reserve
+        nstars = int(np.sum(use))
+        logger.verbose("Checking %d stars for size-magnitude outliers", nstars)
+        if nstars < self.min_per_bin:
+            logger.verbose("Fewer than min_per_bin=%d stars. Skipping SizeMag outliers.",
+                           self.min_per_bin)
+            return stars, 0
+
+        T_star = np.array([self._star_T(s) for s in stars], dtype=float)
+        T_psf = np.array([self._psf_T(s, psf) if not f else np.nan
+                          for s, f in zip(stars, is_flagged)], dtype=float)
+        flux = np.array([s.flux for s in stars], dtype=float)
+        with np.errstate(divide='ignore', invalid='ignore'):
+            ratio = T_star / T_psf
+            mag = np.where(flux > 0, -2.5 * np.log10(flux), np.nan)
+
+        med, sig = self.envelope(mag, ratio, use)
+        with np.errstate(invalid='ignore'):
+            nsig = (ratio - med) / sig
+        # Stars whose size or magnitude cannot be measured are left alone (nan is not bad).
+        if self.upper_only:
+            excess = nsig - self.nsigma
+        else:
+            excess = np.abs(nsig) - self.nsigma
+        bad = excess > 0
+        candidates = use & bad
+        nremoved = int(np.sum(candidates))
+
+        if nremoved == 0:
+            stars = [s.flag_if(b and r and not f)
+                     for s, b, r, f in zip(stars, bad, is_reserve, is_flagged)]
+            logger.debug("No size-magnitude outliers found")
+            return stars, 0
+
+        logger.verbose("Found %d stars outside the %.1f sigma size-magnitude envelope",
+                       nremoved, self.nsigma)
+
+        max_remove = self.max_remove
+        if max_remove is not None and 0 < max_remove < 1:
+            max_remove = int(math.ceil(max_remove * nstars))
+
+        if max_remove is not None and nremoved > max_remove:
+            nremoved = max_remove
+            cand_excess = np.where(candidates, excess, -np.inf)
+            new_thresh = np.sort(cand_excess)[-nremoved]
+            bad = excess >= new_thresh
+
+        new_flags = bad & ~is_flagged
+        stars = [s.flag_if(f) for s, f in zip(stars, new_flags)]
+
+        logger.debug("T_star/T_psf = %s", ratio[new_flags])
+        logger.debug("mag = %s", mag[new_flags])
 
         return stars, nremoved
 

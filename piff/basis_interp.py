@@ -24,10 +24,7 @@ import warnings
 from .interp import Interp
 from .star import Star
 from . import _piff
-try:
-    from ._piff import apply_alpha_batch
-except ImportError:  # pragma: no cover  (an extension built without the separable kernels)
-    apply_alpha_batch = None
+from ._piff import apply_alpha_batch
 from .config import LoggerWrapper
 
 try: 
@@ -79,9 +76,9 @@ def vmap_build_ATA_ATb(Ks, alphas, betas):
 
 
 class PCGFallbackNeeded(RuntimeError):
-    """Raised by BasisInterp._solve_pcg when it cannot converge and the stars carry a design
-    cache instead of an explicit design matrix, so the direct fallback solver cannot be run
-    on them directly.  SimplePSF catches it, rebuilds the explicit matrices and retries.
+    """Raised by BasisInterp._solve_pcg when it does not converge on stars that carry a design
+    cache instead of the explicit A, b, which the direct solver needs.  SimplePSF catches it,
+    rebuilds the explicit A, b and runs the direct solver.
     """
     pass
 
@@ -332,8 +329,7 @@ class BasisInterp(Interp):
     @staticmethod
     def _check_explicit_design(stars, solver):
         if any(s.fit.A is None for s in stars):
-            raise ValueError("The %s solver needs the explicit design matrices.  It cannot be "
-                             "used with PixelGrid(cache_design=True)." % solver)
+            raise ValueError("The %s solver needs the explicit design matrices." % solver)
 
     def _solve_direct_cpp(self, stars, logger):
         """The implementation in C++ of solve() when use_qr = False.
@@ -442,8 +438,8 @@ class BasisInterp(Interp):
         # Reshape dq back into a 2d array and add it to the current solution.
         self.q += dq.reshape(self.q.shape)
 
-    # Above this many bytes, _solve_pcg does not keep the per-star alpha matrices in memory
-    # and instead applies A_i^T (A_i x) directly (about 2x slower per CG iteration).
+    # Above this many bytes, _solve_pcg does not keep the per-star alpha matrices of stars
+    # with an explicit A in memory, and applies A_i^T (A_i x) instead.
     pcg_alpha_memory_budget = 5.e8
 
     def _solve_pcg(self, stars, logger):
@@ -475,13 +471,12 @@ class BasisInterp(Interp):
         makes G the identity, absorbs the (potentially enormous) dynamic range of the
         polynomial basis values, and turns the preconditioner into alpha_bar (x) I.
 
-        Stars fit with PixelGrid(cache_design='separable') carry neither A nor alpha_i, only
-        the separable factors of A_i (cf. SeparablePixelGridDesignCache).  For those the
-        operator is applied directly from the factors (apply_alpha_batch), and alpha_bar is
-        estimated from a subset of pcg_precond_nstars stars (it is only a preconditioner).
+        Stars with a PixelGrid design cache (cf. PixelGridDesignCache) carry no A_i.  For those
+        alpha_i is applied from the separable factors of A_i in C++ (apply_alpha_batch), and
+        alpha_bar is estimated from pcg_precond_nstars of them.
 
         If CG does not converge within pcg_max_iter iterations (e.g. a singular system),
-        we fall back to the direct C++ solver so that the result is never worse than before.
+        we fall back to the direct C++ solver.
         """
         tol = self.pcg_tol
         max_iter = self.pcg_max_iter
@@ -489,90 +484,57 @@ class BasisInterp(Interp):
         self.last_cg_residual = np.nan
         self.last_pcg_fallback = False
 
-        Ks = []
-        As = []
-        bs = []
-        # Stars fit with PixelGrid(cache_design=True) carry no A, b but a design cache with
-        # alpha0 = A^T A / flux^2 (cf. PixelGridDesignCache).  For those we use
-        # alpha_i = flux^2 alpha0_i directly, and never form an explicit A.
-        caches = []     # (alpha0, flux^2) for stars with a dense design cache
-        sep_idx = []    # indices of the stars with a separable design cache
-        for s in stars:
-            Ks.append(self.basis(s))
-            cache = s.fit.design_cache
-            if s.fit.A is None and cache is not None:
-                if getattr(cache, 'design', None) is not None:
-                    sep_idx.append(len(caches))
-                    caches.append(None)
-                else:
-                    caches.append((cache.alpha0, float(s.fit.flux)**2))
-                As.append(None)
-                bs.append(None)
-            else:
-                caches.append(None)
-                As.append(s.fit.A)
-                bs.append(s.fit.b)
-        ncached = sum(c is not None for c in caches) + len(sep_idx)
-        Ks = np.array(Ks, dtype=float)
+        Ks = np.array([self.basis(s) for s in stars], dtype=float)
         nstars, nbasis = Ks.shape
         nparam = self.q.shape[0]
+        # Stars with a design cache (A is None) and with an explicit A.
+        cache_idx = [i for i, s in enumerate(stars) if s.fit.A is None]
+        explicit_idx = [i for i, s in enumerate(stars) if s.fit.A is not None]
+        As = [s.fit.A for s in stars]
+        caches = [s.fit.design_cache for s in stars]
 
-        # alpha_i = A_i^T A_i and beta_i = A_i^T b_i for each star.
-        # Keep the alpha_i if they fit in memory (fast batched matvec); otherwise apply
-        # A_i^T (A_i x) on the fly.
-        store_alpha = (ncached == 0 and
+        store_alpha = (not cache_idx and
                        nstars * nparam * nparam * 8 <= self.pcg_alpha_memory_budget)
         alphas = np.empty((nstars, nparam, nparam)) if store_alpha else None
         alpha_bar = np.zeros((nparam, nparam))
         alpha_bar_wsum = 0.   # sum of the weights of the stars that went into alpha_bar
         betas = np.empty((nstars, nparam))
         weights = np.empty(nstars)
-        tmp = np.empty((nparam, nparam)) if ncached else None
-        # Separable caches: the operator is applied from the factors (below), and alpha_bar
-        # only gets a subset of them (forming each alpha0 is as expensive as the dense cache).
-        sep_designs = [stars[i].fit.design_cache.design for i in sep_idx]
-        sep_scales = np.array([float(stars[i].fit.flux)**2 for i in sep_idx])
-        nsub = self.pcg_precond_nstars
-        if nsub is None or nsub >= len(sep_idx):
-            sep_sub = set(sep_idx)
-        else:
-            # Prefer the stars whose alpha0 is already computed (from an earlier iteration;
-            # the cache keeps it), then fill up with evenly spaced ones.
-            sep_sub = set(i for i in sep_idx if stars[i].fit.design_cache.has_alpha0)
-            if len(sep_sub) > nsub:
-                sep_sub = set(sorted(sep_sub)[:nsub])
-            others = [i for i in sep_idx if i not in sep_sub]
-            nmore = nsub - len(sep_sub)
-            if nmore > 0 and others:
-                pick = np.unique(np.linspace(0, len(others)-1, nmore).round().astype(int))
-                sep_sub.update(others[j] for j in pick)
-        for i, (A, b) in enumerate(zip(As, bs)):
-            if A is None:
-                cache = stars[i].fit.design_cache
-                f2 = float(stars[i].fit.flux)**2
-                weights[i] = f2 * cache.trace0
-                betas[i] = stars[i].fit.beta
-                if caches[i] is not None:
-                    np.multiply(caches[i][0], f2, out=tmp)
-                    alpha_bar += tmp
-                    alpha_bar_wsum += weights[i]
-                elif i in sep_sub:
-                    # Only the lower triangle is needed: cho_factor(lower=True) below.
-                    np.multiply(cache.alpha0_lower(), f2, out=tmp)
-                    alpha_bar += tmp
-                    alpha_bar_wsum += weights[i]
-                continue
+
+        for i in explicit_idx:
+            A = As[i]
             alpha = A.T.dot(A)
             if store_alpha:
                 alphas[i] = alpha
             alpha_bar += alpha
             weights[i] = np.trace(alpha)
             alpha_bar_wsum += weights[i]
-            betas[i] = A.T.dot(b)
-        del tmp
+            betas[i] = A.T.dot(stars[i].fit.b)
+
+        designs = [caches[i].design for i in cache_idx]
+        flux2 = np.array([float(stars[i].fit.flux)**2 for i in cache_idx])
+        for i in cache_idx:
+            weights[i] = float(stars[i].fit.flux)**2 * caches[i].trace0
+            betas[i] = stars[i].fit.beta
+        # alpha_bar is only a preconditioner, so a subset of these stars is enough.  Prefer the
+        # ones whose alpha0 was already computed in an earlier iteration, then evenly spaced ones.
+        nsub = self.pcg_precond_nstars
+        if nsub is None or nsub >= len(cache_idx):
+            precond_idx = list(cache_idx)
+        else:
+            precond_idx = [i for i in cache_idx if caches[i].has_alpha0][:nsub]
+            others = [i for i in cache_idx if not caches[i].has_alpha0]
+            nmore = nsub - len(precond_idx)
+            if nmore > 0 and others:
+                pick = np.unique(np.linspace(0, len(others)-1, nmore).round().astype(int))
+                precond_idx += [others[j] for j in pick]
+        for i in sorted(precond_idx):
+            # Only the lower triangle is needed (cho_factor(lower=True) below).
+            alpha_bar += caches[i].alpha0_lower() * float(stars[i].fit.flux)**2
+            alpha_bar_wsum += weights[i]
         logger.debug('pcg: nstars=%d nparam=%d nbasis=%d store_alpha=%s ncached=%d '
-                     'nseparable=%d (%d in the preconditioner)',
-                     nstars, nparam, nbasis, store_alpha, ncached, len(sep_idx), len(sep_sub))
+                     '(%d in the preconditioner)',
+                     nstars, nparam, nbasis, store_alpha, len(cache_idx), len(precond_idx))
 
         try:
             # Whiten the basis: G = sum_i w_i K_i K_i^T = L L^T, kappa_i = L^-1 K_i.
@@ -591,7 +553,7 @@ class BasisInterp(Interp):
             cf = scipy.linalg.cho_factor(alpha_bar, lower=True, check_finite=False)
         except (np.linalg.LinAlgError, scipy.linalg.LinAlgError, ValueError) as e:
             self.last_pcg_fallback = True
-            if ncached:
+            if cache_idx:
                 raise PCGFallbackNeeded('pcg solver: %s.' % e)
             logger.warning('pcg solver: %s.  Falling back to direct solver.', e)
             self._solve_direct_cpp(stars, logger)
@@ -602,26 +564,17 @@ class BasisInterp(Interp):
             Y = Q.dot(kappa.T)  # (nparam, nstars); column i is Q kappa_i
             if store_alpha:
                 Z = np.matmul(alphas, Y.T[:, :, np.newaxis])[:, :, 0].T
-            elif ncached:
-                YT = np.ascontiguousarray(Y.T)  # (nstars, nparam)
-                ZT = np.empty_like(YT)
-                if len(sep_idx) == nstars:
-                    ZT = apply_alpha_batch(sep_designs, sep_scales, YT)
-                elif sep_idx:
-                    ZT[sep_idx] = apply_alpha_batch(sep_designs, sep_scales, YT[sep_idx])
-                for i, A in enumerate(As):
-                    if caches[i] is not None:
-                        alpha0, f2 = caches[i]
-                        np.dot(alpha0, YT[i], out=ZT[i])
-                        ZT[i] *= f2
-                    elif A is not None:
-                        ZT[i] = A.T.dot(A.dot(YT[i]))
-                return ZT.T.dot(kappa)
+                return Z.dot(kappa)
+            YT = np.ascontiguousarray(Y.T)  # (nstars, nparam)
+            if len(cache_idx) == nstars:
+                ZT = apply_alpha_batch(designs, flux2, YT)
             else:
-                Z = np.empty_like(Y)
-                for i, A in enumerate(As):
-                    Z[:, i] = A.T.dot(A.dot(Y[:, i]))
-            return Z.dot(kappa)
+                ZT = np.empty_like(YT)
+                if cache_idx:
+                    ZT[cache_idx] = apply_alpha_batch(designs, flux2, YT[cache_idx])
+                for i in explicit_idx:
+                    ZT[i] = As[i].T.dot(As[i].dot(YT[i]))
+            return ZT.T.dot(kappa)
 
         def precondition(Rm):
             return scipy.linalg.cho_solve(cf, Rm, check_finite=False)
@@ -661,7 +614,7 @@ class BasisInterp(Interp):
 
         if not converged:
             self.last_pcg_fallback = True
-            if ncached:
+            if cache_idx:
                 raise PCGFallbackNeeded(
                     'pcg solver did not converge in %d iterations (residual %.2e).' % (
                         self.last_cg_iterations, self.last_cg_residual))
@@ -754,6 +707,9 @@ class BasisPolynomial(BasisInterp):
        ~15000 x 15000 matrix).  The result agrees with the direct solvers to about
        ``pcg_tol`` in relative residual (default 1e-12).  If the iteration does not converge
        (e.g. for a singular system), it falls back to the "cpp" solver.
+       With a ``PixelGrid(centered=False)`` model, the stars' design matrices are not built:
+       they are kept in a separable form across the iterations of the fit and applied in C++
+       (cf. ``PixelGridDesignCache``), which is faster and uses much less memory.
 
     Use type name "BasisPolynomial" in a config field to use this interpolant.
 
@@ -773,10 +729,9 @@ class BasisPolynomial(BasisInterp):
     :param pcg_tol:     Relative residual at which the "pcg" solver stops. [default: 1.e-12]
     :param pcg_max_iter: Maximum number of conjugate gradient iterations for the "pcg" solver
                         before falling back to the direct solver. [default: 500]
-    :param pcg_precond_nstars: For stars fit with ``PixelGrid(cache_design='separable')``,
-                        the number of stars (evenly spaced in the list) whose A_i^T A_i are
-                        formed to build the "pcg" preconditioner.  None means all of them.
-                        [default: 50]
+    :param pcg_precond_nstars: When the stars carry a PixelGrid design cache (see above), the
+                        number of stars whose A_i^T A_i are formed to build the "pcg"
+                        preconditioner.  None means all of them. [default: 50]
     :param logger:      A logger object for logging debug info. [default: None]
     """
     _type_name = 'BasisPolynomial'
@@ -860,12 +815,10 @@ class BasisPolynomial(BasisInterp):
             'solver': solver,
         }
         if solver == "pcg":
-            # Only write these when relevant, so files made with other solvers are unchanged.
+            # Only written for pcg, so the files of the other solvers are unchanged.
             self.kwargs['pcg_tol'] = pcg_tol
             self.kwargs['pcg_max_iter'] = pcg_max_iter
-            if pcg_precond_nstars != 50:
-                # Only write a non-default value, so existing files are unchanged.
-                self.kwargs['pcg_precond_nstars'] = pcg_precond_nstars
+            self.kwargs['pcg_precond_nstars'] = pcg_precond_nstars
 
         # Now build a mask that picks the desired polynomial products
         # Start with 1d arrays giving orders in all dimensions

@@ -26,148 +26,44 @@ from .model import Model
 from .star import Star
 from .util import HouseholderTransform
 
-try:
-    from ._piff import SeparableDesign, apply_alpha_batch
-except ImportError:  # pragma: no cover  (an extension built without the separable kernels)
-    SeparableDesign = None
-    apply_alpha_batch = None
+from ._piff import SeparableDesign
+
 
 class PixelGridDesignCache:
     r"""The quadratic form of a star's chisq for a PixelGrid model with centered=False,
-    cached across iterations of the PSF fit.
+    kept on the star across the iterations of the PSF fit.
 
-    With unit-flux normalization (fit_flux=False) and no centroid constraint, the model drawn
-    on the star's pixels is exactly linear in the parameters:
-
-        model = f A0 p / sum(p)
-
-    where A0 is the (unweighted, flux-free) design matrix built by PixelGrid.chisq, f is the
-    star's flux and p its parameter vector.  Writing W for the pixel weights, d for the data
-    and g = f / sum(p), the quantities that PixelGrid.chisq and PSF.reflux compute are
+    Without a centroid constraint and with fit_flux=False, the model drawn on the star's pixels
+    is linear in the parameters p, model = f A0 p / sum(p), where A0 is the unweighted,
+    flux-free design matrix and f the star's flux.  With W the pixel weights, d the data,
+    g = f / sum(p), alpha0 = A0^T W A0 and c = A0^T W d:
 
         chisq = d^T W d - 2 g p.c + g^2 p^T alpha0 p
         A^T A = f^2 alpha0
         A^T b = f (c - g alpha0 p)
 
-    with alpha0 = A0^T W A0 and c = A0^T W d.  Both depend only on the pixel data, the weights
-    and the star center, none of which change between iterations in the usual
-    centered=False fit, so they are computed once and reused.
+    alpha0 and c depend only on the data, the weights and the star center, so they do not
+    change between iterations.  Row j of A0 is the outer product of the 1-d interpolation
+    weights of pixel j in v and u, so A0 is stored as those factors in a C++
+    ``SeparableDesign``, from which alpha0 p and p^T alpha0 p are computed without forming
+    alpha0.
 
-    The fit uses the pixels within maxuv of the center ("mask"), while reflux's chisq uses
-    every pixel with non-zero weight.  For the (few) extra pixels we keep the explicit
-    weighted rows E = sqrt(W) A0 and e = sqrt(W) d, so that
-    p^T alpha0_full p = p^T alpha0 p + |E p|^2 and p.c_full = p.c + (E p).e.
+    The fit uses the pixels within maxuv of the center (the "mask"), while the reflux uses all
+    the pixels with non-zero weight, so the other pixels are kept in a second SeparableDesign.
 
-    :param data:        The StarData the cache was built from (identity is part of the key).
+    :param data:        The StarData the cache was built from.
     :param center:      The star center used to build it.
     :param nparams:     The number of model parameters.
-    :param signature:   The PixelGrid signature (size, scale, interp, fit_flux).
+    :param signature:   The PixelGrid signature (size, scale, interp).
     :param num:         The model number for star.fit.get_params.
-    :param alpha0:      A0^T W A0 on the masked pixels.
+    :param design:      A SeparableDesign for the masked pixels (weights included).
     :param c:           A0^T W d on the masked pixels.
     :param dd:          d^T W d on the masked pixels.
-    :param nmask:       The number of masked pixels (the chisq dof).
-    :param E:           sqrt(W) A0 on the extra pixels.
-    :param e:           sqrt(W) d on the extra pixels.
+    :param nmask:       The number of masked pixels.
+    :param extra:       A SeparableDesign for the other pixels with non-zero weight, or None.
+    :param c_extra:     A0^T W d on those pixels.
+    :param dd_extra:    d^T W d on those pixels.
     :param nfull:       The total number of pixels with non-zero weight.
-    """
-    def __init__(self, data, center, nparams, signature, num,
-                 alpha0, c, dd, nmask, E, e, nfull):
-        self.data = data
-        self.center = tuple(center)
-        self.nparams = nparams
-        self.signature = signature
-        self.num = num
-        self.alpha0 = alpha0
-        self.trace0 = np.trace(alpha0)
-        self.c = c
-        self.dd = dd
-        self.nmask = nmask
-        self.E = E
-        self.e = e
-        self.nfull = nfull
-
-    @property
-    def nbytes(self):
-        return self.alpha0.nbytes + self.c.nbytes + self.E.nbytes + self.e.nbytes
-
-    def is_valid_for(self, star, signature):
-        """Whether this cache applies to the given star (same data, center and model).
-        """
-        if star.data is not self.data or signature != self.signature:
-            return False
-        if tuple(star.fit.center) != self.center:
-            return False
-        params = star.fit.get_params(self.num)
-        return params is not None and len(params) == self.nparams
-
-    def _scale(self, fit):
-        params = fit.get_params(self.num)
-        sp = np.sum(params)
-        if sp == 0.:
-            raise ValueError("PixelGrid parameters sum to zero")
-        # Note: float() so that a float32 flux (e.g. from a float32 image) doesn't make the
-        # arithmetic below single precision.
-        return params, float(fit.flux) / sp
-
-    def chisq_dof(self, fit):
-        """The chisq and dof on the masked pixels, as PixelGrid.chisq computes them.
-        """
-        p, g = self._scale(fit)
-        chisq = self.dd - 2.*g*p.dot(self.c) + g*g*p.dot(self.alpha0.dot(p))
-        return chisq, self.nmask
-
-    def alpha(self, fit):
-        """A^T A for the star's current flux.
-        """
-        return float(fit.flux)**2 * self.alpha0
-
-    def beta(self, fit):
-        """A^T b for the star's current flux and parameters.
-        """
-        p, g = self._scale(fit)
-        return float(fit.flux) * (self.c - g*self.alpha0.dot(p))
-
-    def reflux(self, fit):
-        """The flux-only reflux solution on all pixels with non-zero weight, as PSF.reflux
-        computes it when the center is not fit.
-
-        :returns: (new_flux, new_chisq, new_dof)
-        """
-        p, g = self._scale(fit)
-        Ep = self.E.dot(p)
-        pc = p.dot(self.c) + Ep.dot(self.e)
-        pap = p.dot(self.alpha0.dot(p)) + Ep.dot(Ep)
-        dd = self.dd + self.e.dot(self.e)
-        # Same formulation as PSF.reflux: flux_ratio = sum(w model data) / sum(w model^2)
-        f_data = g * pc
-        f_model = g*g*pap or 1  # Don't let f_model = 0
-        new_flux = float(fit.flux) * (f_data / f_model)
-        g2 = new_flux / np.sum(fit.get_params(self.num))
-        new_chisq = dd - 2.*g2*pc + g2*g2*pap
-        return new_flux, new_chisq, self.nfull - 1
-
-
-class SeparablePixelGridDesignCache(PixelGridDesignCache):
-    r"""The same quadratic form as PixelGridDesignCache, but without the dense alpha0.
-
-    The design matrix of a PixelGrid is separable: row j of A0 is the outer product of the
-    1-d interpolation weights in u and v of image pixel j, on a (2 xr)^2 window of the grid.
-    This cache stores those weights (a few hundred KB per star instead of the
-    nparams^2 doubles of alpha0) in a ``SeparableDesign`` C++ object and evaluates every
-    quantity (chisq, A^T b, alpha0 p, p^T alpha0 p, the reflux) with it: a (2 xr)^2 bilinear
-    form and a rank-1 scatter per pixel, which is compute bound, rather than streaming
-    alpha0 through memory.  The pcg solver applies the normal operator directly from these
-    weights (``apply_alpha_batch``) and never forms alpha0 at all.
-
-    :param data, center, nparams, signature, num, nmask, nfull:  As for PixelGridDesignCache.
-    :param design:      A SeparableDesign for the masked pixels (weights W included).
-    :param c:           A0^T W d on the masked pixels.
-    :param dd:          d^T W d on the masked pixels.
-    :param extra:       A SeparableDesign for the pixels with non-zero weight outside the
-                        mask (None if there are none).
-    :param c_extra:     A0^T W d on those extra pixels.
-    :param dd_extra:    d^T W d on those extra pixels.
     """
     def __init__(self, data, center, nparams, signature, num,
                  design, c, dd, nmask, extra, c_extra, dd_extra, nfull):
@@ -196,25 +92,33 @@ class SeparablePixelGridDesignCache(PixelGridDesignCache):
             n += self._alpha0_lower.nbytes
         return n
 
+    def is_valid_for(self, star, signature):
+        """Whether this cache applies to the given star (same data, center and model).
+        """
+        if star.data is not self.data or signature != self.signature:
+            return False
+        if tuple(star.fit.center) != self.center:
+            return False
+        params = star.fit.get_params(self.num)
+        return params is not None and len(params) == self.nparams
+
     @property
     def alpha0(self):
-        """The dense, symmetric A0^T W A0, computed on demand (cf. alpha0_lower).
+        """The dense, symmetric A0^T W A0.
         """
         lower = self.alpha0_lower()
         return lower + np.tril(lower, -1).T
 
     def alpha0_lower(self):
-        """The lower triangle of A0^T W A0 (the upper triangle is left as zeros).
+        """The lower triangle of A0^T W A0 (the upper triangle is zero).
 
-        The pcg solver only needs this (for its Cholesky factorization of alpha_bar), and it
-        is half the work of the full matrix.  It is kept once computed (nparams^2 doubles),
-        since the solver asks for it from the same few stars in every iteration; the memory
-        goes away with the cache at the end of the fit.
+        It is kept once computed, since the pcg solver uses it for the same stars in every
+        iteration to build its preconditioner.
         """
         if self._alpha0_lower is None:
             A = self.design.design()
             if A.shape[0] == 0:
-                # (A fully masked star.  BLAS does not accept an empty matrix.)
+                # BLAS does not accept an empty matrix.
                 self._alpha0_lower = np.zeros((self.nparams, self.nparams))
             else:
                 A *= np.sqrt(self.design.weights)[:, np.newaxis]
@@ -223,27 +127,47 @@ class SeparablePixelGridDesignCache(PixelGridDesignCache):
 
     @property
     def has_alpha0(self):
-        """Whether alpha0_lower has already been computed (and kept)."""
+        """Whether alpha0_lower has already been computed."""
         return self._alpha0_lower is not None
 
+    def _scale(self, fit):
+        params = fit.get_params(self.num)
+        sp = np.sum(params)
+        if sp == 0.:
+            raise ValueError("PixelGrid parameters sum to zero")
+        # float() so that a float32 flux does not make the arithmetic single precision.
+        return params, float(fit.flux) / sp
+
     def chisq_dof(self, fit):
+        """The chisq and dof on the masked pixels, as PixelGrid.chisq computes them.
+        """
         p, g = self._scale(fit)
         chisq = self.dd - 2.*g*p.dot(self.c) + g*g*self.design.quad(p)
         return chisq, self.nmask
 
     def alpha(self, fit):
+        """A^T A for the star's current flux.
+        """
         return float(fit.flux)**2 * self.alpha0
 
     def beta(self, fit):
+        """A^T b for the star's current flux and parameters.
+        """
         p, g = self._scale(fit)
         return float(fit.flux) * (self.c - g*self.design.apply_alpha(p))
 
     def reflux(self, fit):
+        """The flux-only reflux on all the pixels with non-zero weight, as PSF.reflux computes
+        it when the center is not fit.
+
+        :returns: (new_flux, new_chisq, new_dof)
+        """
         p, g = self._scale(fit)
         pc = p.dot(self.c_full)
         pap = self.design.quad(p)
         if self.extra is not None:
             pap += self.extra.quad(p)
+        # Same as PSF.reflux: flux_ratio = sum(w model data) / sum(w model^2)
         f_data = g * pc
         f_model = g*g*pap or 1  # Don't let f_model = 0
         new_flux = float(fit.flux) * (f_data / f_model)
@@ -286,26 +210,6 @@ class PixelGrid(Model):
     :param fit_flux:    If True, the PSF model will include the flux value.  This is useful when
                         this model is an element of a Sum composite PSF. [default: False,
                         unless init=='zero', in which case it is automatically True.]
-    :param cache_design: If set, cache the quadratic form of each star's chisq (built from the
-                        unweighted, flux-free design matrix A0) on the star the first time
-                        ``chisq`` is called, and reuse it in later iterations of the PSF fit
-                        instead of redrawing the model and rebuilding the design matrix.
-                        The cache is exact whenever the star's pixel data, weights and center
-                        are unchanged between iterations, which is the case for
-                        ``centered=False`` fits without a ``gain`` property (e.g. the
-                        Rubin/LSST configuration); it is rebuilt automatically otherwise.
-                        Two forms are available: ``True`` or ``'alpha'`` stores the dense
-                        normal matrix A0^T W A0 of each star (size^4 doubles, e.g. 3 MB for
-                        size 25), which the solver streams through memory at every
-                        conjugate-gradient iteration; ``'separable'`` stores the 1-d
-                        interpolation weights that A0 is the outer product of (~0.2 MB) and
-                        applies everything from them with C++ kernels (compute bound, no
-                        dense matrix formed; see ``SeparablePixelGridDesignCache``).  Stars
-                        then carry no explicit design matrix, so this option requires an
-                        interpolator solver that only needs A^T A and A^T b
-                        (``BasisPolynomial(solver='pcg')``).  It is ignored for
-                        ``centered=True``, ``fit_flux=True`` and composite PSFs.  This option
-                        is not written to the output file. [default: False]
     :param logger:      A logger object for logging debug info. [default: None]
     """
 
@@ -313,7 +217,7 @@ class PixelGrid(Model):
     _method = 'no_pixel'
 
     def __init__(self, scale, size, interp=None, centered=True, init=None, fit_flux=False,
-                 cache_design=False, logger=None):
+                 logger=None):
         from .config import LoggerWrapper
         logger = LoggerWrapper(logger)
         if init == 'hsm':
@@ -336,24 +240,12 @@ class PixelGrid(Model):
         self._centered = centered
         self._init = init
         self._fit_flux = fit_flux
-        if cache_design in (False, None, 'none'):
-            self._cache_design = False
-        elif cache_design in (True, 'alpha'):
-            self._cache_design = 'alpha'
-        elif cache_design == 'separable':
-            if SeparableDesign is None:  # pragma: no cover
-                raise ValueError("cache_design='separable' needs the piff._piff extension "
-                                 "built with the SeparableDesign kernels")
-            self._cache_design = 'separable'
-        else:
-            raise ValueError("Invalid cache_design %r.  Expected False, True ('alpha') or "
-                             "'separable'." % (cache_design,))
-        if self._cache_design and (centered or fit_flux):
-            logger.warning("PixelGrid cache_design=%r is ignored with centered=True or "
-                           "fit_flux=True.", cache_design)
-        # Everything the cached quadratic form depends on besides the star itself.
-        self._cache_signature = (size, scale, repr(self.interp), bool(fit_flux),
-                                 self._cache_design)
+        # Set by SimplePSF when the interpolator's solver works from A^T A and A^T b only
+        # (solver='pcg').  Then chisq keeps the star's quadratic form in a PixelGridDesignCache
+        # when it can (see _can_cache_design) instead of building A and b.
+        self._use_design_cache = False
+        # Everything the design cache depends on besides the star itself.
+        self._cache_signature = (size, scale, repr(self.interp))
 
         # We will limit the calculations to |u|, |v| <= maxuv
         self.maxuv = (self.size+1)/2. * self.scale
@@ -496,7 +388,6 @@ class PixelGrid(Model):
         assert draw_method in (None, 'no_pixel')
         logger = LoggerWrapper(logger)
         # Get chisq Taylor expansion for linearized model
-        # (This needs the explicit A, b, so bypass the design cache if it is enabled.)
         star1 = self.chisq(star, logger=logger, convert_func=convert_func, _explicit=True)
 
         # The chisq function calculates A and b where
@@ -559,10 +450,9 @@ class PixelGrid(Model):
         Use transform_params and reconstruct_params when interpolating these fitting
         coordinates.
 
-        If the model was built with ``cache_design=True`` (and the conditions listed there
-        hold), the returned Star instead holds ``A = b = None`` and a ``fit.design_cache``
-        from which ``fit.alpha`` (= A^T A) and ``fit.beta`` (= A^T b) are computed on demand.
-        Pass ``_explicit=True`` to force the explicit A, b.
+        When the design cache is in use (see _can_cache_design), the returned Star instead
+        holds ``A = b = None`` and a ``fit.design_cache`` from which ``fit.alpha`` (= A^T A)
+        and ``fit.beta`` (= A^T b) are computed.  ``_explicit=True`` forces the explicit A, b.
 
         :param star:            A Star instance
         :param logger:          A logger object for logging debug info. [default: None]
@@ -582,20 +472,14 @@ class PixelGrid(Model):
         logger.debug('Start chisq function')
         logger.debug('initial params = %s',star.fit.get_params(self._num))
 
-        data, weight, u, v = star.data.getDataVector()
-
-        if (self._cache_design and not _explicit and convert_func is None
-                and self._centroid_transform is None and not self._fit_flux):
-            # The model is exactly linear in the parameters here (model = flux * A0 p / sum(p)),
-            # so chisq, A^T A and A^T b follow from a cached quadratic form.  No drawing needed.
-            cache = star.fit.design_cache
-            if cache is None or not cache.is_valid_for(star, self._cache_signature):
-                logger.debug('building design cache')
-                cache = self._build_design_cache(star, data, weight, u, v)
+        if not _explicit and self._can_cache_design(convert_func):
+            cache = self._get_design_cache(star)
             chisq, dof = cache.chisq_dof(star.fit)
             logger.debug('chisq,dof = %s,%s (from design cache)',chisq,dof)
             return Star(star.data, star.fit.withNew(chisq=chisq, dof=dof, A=None, b=None,
                                                     design_cache=cache))
+
+        data, weight, u, v = star.data.getDataVector()
 
         prof = self.getProfile(star.fit.get_params(self._num))._shift(*star.fit.center)
         logger.debug('prof.flux = %s',prof.flux)
@@ -744,7 +628,7 @@ class PixelGrid(Model):
         Row i of A0 is the outer product of the 1-d interpolation weights
         ``vwt[i]`` (v direction) and ``uwt[i]`` (u direction), placed on the (2 xr)^2 window
         of grid pixels starting at ``(vi[i] - xr + origin + 1, ui[i] - xr + origin + 1)``
-        and clipped at the grid edges.  See _unweighted_design_python for the fill.
+        and clipped at the grid edges.
 
         :param u, v:        Positions of the image pixels relative to the star center, in the
                             model's uv units.
@@ -785,88 +669,35 @@ class PixelGrid(Model):
 
         :returns: A0, an (npix, nparams) Fortran-ordered array.
         """
-        # The main reason this is faster than drawing each basis pixel with GalSim is that we
-        # only compute the interpolation xvals for npix * (2*xr) * 2, rather than
-        # npix * (2*xr)**2 by leveraging the fact that each interpolation coefficient gets
-        # repeated for multiple basis pixels.
+        # This is faster than drawing each basis pixel with GalSim because the interpolation
+        # xvals are only computed npix * (2*xr) * 2 times, rather than npix * (2*xr)**2:
+        # each one is shared by a row or a column of the (2*xr)^2 window.
         uwt, vwt, ui, vi = self._design_factors(u, v, flux_scaling)
-        if SeparableDesign is not None:
-            # The C++ fill gives bitwise the same matrix as the Python loop below.
-            design = SeparableDesign(uwt, vwt, ui, vi, np.ones(len(ui)), self.size,
-                                     self._origin)
-            return design.design()
-        return self._unweighted_design_python(uwt, vwt, ui, vi)  # pragma: no cover
+        design = SeparableDesign(uwt, vwt, ui, vi, np.ones(len(ui)), self.size, self._origin)
+        return design.design()
 
-    def _unweighted_design_python(self, uwt, vwt, ui, vi):
-        """The pure Python fill of A0 from its separable factors (cf. _design_factors).
+    def _can_cache_design(self, convert_func=None):
+        """Whether chisq and reflux can use a PixelGridDesignCache.
+
+        This requires the model to be linear in the parameters (no centroid constraint, no
+        flux parameter, no convert_func), and SimplePSF to have enabled the cache, which it
+        does for solver='pcg'.
         """
-        npix = len(ui)
-        A = np.zeros((npix, self._nparams), dtype=float, order='F')
-        xr = uwt.shape[1] // 2
+        return (self._use_design_cache and convert_func is None
+                and self._centroid_transform is None and not self._fit_flux)
 
-        # Now the tricky part.  We need to figure out which basis pixel each of those
-        # combinations belongs to.
-        # This is easier to do if we don't loop over basis pixels, but rather loop over the
-        # image pixels.  Then we can fill the appropriate columns in the A matrix for each row.
-        # For each row, the columns we need are those with
-        #   int(u) - xrange + 1 <= du < int(u) + xrange + 1
-        #   int(v) - xrange + 1 <= dv < int(v) + xrange + 1
-        # We can figure this out by slicing into an array that has the same shape
-        # as the grid with the running index indicating which basis pixel corresponds
-        # to each location.
-        col_index = np.arange(self._nparams).reshape(self.size, self.size)
-
-        # For each row, we need the outer product of uwt and vwt.
-        # Not the whole thing all the time, but despite that, it's faster to
-        # have numpy do this product all at once in a single C call rather than
-        # separately for each row.
-        uvwt = uwt[:, np.newaxis, :] * vwt[:, :, np.newaxis]
-
-        for i in range(npix):
-            # i1:i2 is the slice for the v direction into the col_index array.
-            # p1:p2 is the slice for the v direction into the uwt array.
-            # Normally p1:p2 is just 0:2*xr, but we need to be careful about going
-            # off the edge of the grid, so it may be smaller than this.
-            i1 = vi[i] - xr + self._origin + 1
-            i2 = vi[i] + xr + self._origin + 1
-            p1 = 0
-            p2 = 2*xr
-            if i1 < 0:
-                p1 = -i1
-                i1 = 0
-            if i2 > self.size:
-                p2 -= i2 - self.size
-                i2 = self.size
-            # Repeat for u using j1:j2 and q1:q2
-            j1 = ui[i] - xr + self._origin + 1
-            j2 = ui[i] + xr + self._origin + 1
-            q1 = 0
-            q2 = 2*xr
-            if j1 < 0:
-                q1 = -j1
-                j1 = 0
-            if j2 > self.size:
-                q2 -= j2 - self.size
-                j2 = self.size
-            if i2 <= i1 or j2 <= j1:
-                # Pixel is outside the support of the interpolated grid: the row is all zero.
-                # (Cannot happen for pixels within maxuv of the center.)
-                continue
-
-            # Now we have the right indices for everything
-            # i1:i2 are the v indices in the col_index array.
-            # j1:j2 are the u indices in the col_index array.
-            # p1:p2 are the v indices to use
-            # q1:q2 are the u indices to use
-            # The interpolation coefficients are the outer product of these.
-            # cols are the indices of the corresponding basis pixels.
-            cols = col_index[i1:i2, j1:j2]
-            A[i, cols.ravel()] = uvwt[i, p1:p2, q1:q2].ravel()
-        return A
-
-    def _build_design_cache(self, star, data, weight, u, v):
-        """Build the cached quadratic form for a star.  See PixelGridDesignCache.
+    def _get_design_cache(self, star):
+        """Return the star's design cache, building it if it is missing or out of date.
         """
+        cache = star.fit.design_cache
+        if cache is None or not cache.is_valid_for(star, self._cache_signature):
+            cache = self._build_design_cache(star)
+        return cache
+
+    def _build_design_cache(self, star):
+        """Build the PixelGridDesignCache of a star.
+        """
+        data, weight, u, v = star.data.getDataVector()
         u0, v0 = star.fit.center
         u = u - u0
         v = v - v0
@@ -876,67 +707,33 @@ class PixelGrid(Model):
         data = np.asarray(data, dtype=float)
         flux_scaling = star.data.pixel_area / self.pixel_area
 
-        if self._cache_design == 'separable':
-            w = weight[mask]
-            design = SeparableDesign(*self._design_factors(u[mask], v[mask], flux_scaling),
+        def build(sel):
+            w = weight[sel]
+            d = data[sel]
+            design = SeparableDesign(*self._design_factors(u[sel], v[sel], flux_scaling),
                                      w, self.size, self._origin)
-            dm = data[mask]
-            c = design.adjoint(w * dm)
-            dd = np.sum(w * dm * dm)
-            if np.any(extra):
-                we = weight[extra]
-                ext = SeparableDesign(*self._design_factors(u[extra], v[extra], flux_scaling),
-                                      we, self.size, self._origin)
-                de = data[extra]
-                c_extra = ext.adjoint(we * de)
-                dd_extra = np.sum(we * de * de)
-            else:
-                ext = None
-                c_extra = 0.
-                dd_extra = 0.
-            return SeparablePixelGridDesignCache(
-                star.data, star.fit.center, self._nparams, self._cache_signature, self._num,
-                design, c, dd, int(np.sum(mask)), ext, c_extra, dd_extra, int(np.sum(good)))
+            return design, design.adjoint(w * d), np.sum(w * d * d)
 
-        # Rows used for the fit (same as the explicit A): sqrt(w) A0 and sqrt(w) data.
-        Am = self._unweighted_design(u[mask], v[mask], flux_scaling)
-        sw = np.sqrt(weight[mask])
-        Am *= sw[:, np.newaxis]
-        dm = sw * data[mask]
-        alpha0 = Am.T.dot(Am)
-        c = Am.T.dot(dm)
-        dd = dm.dot(dm)
-
-        # Rows with non-zero weight outside the fitting mask.  They don't enter the fit, but
-        # reflux's chisq includes them.
-        Ae = self._unweighted_design(u[extra], v[extra], flux_scaling)
-        swe = np.sqrt(weight[extra])
-        Ae *= swe[:, np.newaxis]
-        e = swe * data[extra]
-
-        return PixelGridDesignCache(star.data, star.fit.center, self._nparams,
-                                    self._cache_signature, self._num,
-                                    alpha0, c, dd, int(np.sum(mask)), Ae, e, int(np.sum(good)))
+        design, c, dd = build(mask)
+        if np.any(extra):
+            ext, c_extra, dd_extra = build(extra)
+        else:
+            ext, c_extra, dd_extra = None, 0., 0.
+        return PixelGridDesignCache(
+            star.data, star.fit.center, self._nparams, self._cache_signature, self._num,
+            design, c, dd, int(np.sum(mask)), ext, c_extra, dd_extra, int(np.sum(good)))
 
     def reflux_from_cache(self, star):
-        """Compute the reflux solution (flux only; the center is fixed) from the star's
-        design cache, equivalent to PSF.reflux when fit_center is False.
-
-        If the model caches its design (cache_design) but the star has no valid cache yet
-        (e.g. the reflux PSF.fit does right after the initialization), the cache is built
-        here and returned, so that the caller can attach it to the star for the chisq calls
-        that follow.
+        """The flux-only reflux of a star (PSF.reflux with fit_center=False) computed from its
+        design cache, which is built if needed.
 
         :param star:    A Star instance.
 
-        :returns: (flux, chisq, dof, cache), or None if the model does not cache designs.
+        :returns: (flux, chisq, dof, cache), or None if the design cache is not in use.
         """
-        if not self._cache_design or self._centroid_transform is not None or self._fit_flux:
+        if not self._can_cache_design():
             return None
-        cache = star.fit.design_cache
-        if cache is None or not cache.is_valid_for(star, self._cache_signature):
-            data, weight, u, v = star.data.getDataVector()
-            cache = self._build_design_cache(star, data, weight, u, v)
+        cache = self._get_design_cache(star)
         return cache.reflux(star.fit) + (cache,)
 
     def getProfile(self, params):
@@ -1026,9 +823,6 @@ class PixelGrid(Model):
         # Remove them if they are present.
         kwargs.pop('degenerate', None)
         kwargs.pop('start_sigma', None)
-        # cache_design is a fitting-time option that is never written to the output file,
-        # but pop it just in case.
-        kwargs.pop('cache_design', None)
 
         # Some (even older -- v0.2.x) files don't include the interp.  The default back then
         # was Lanczos(3), so if it's not present, set it to that.

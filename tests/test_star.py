@@ -994,7 +994,7 @@ def test_starfit_copy():
     assert fit2.A is fit.A
     assert fit2.b is fit.b
 
-    # A design cache (cf. PixelGrid cache_design) is shared too, but not pickled.
+    # A design cache (cf. PixelGridDesignCache) is shared too, but not pickled.
     import pickle, copy
     cache = object()
     fit = piff.StarFit(np.arange(5.), flux=2., A=A, b=b, design_cache=cache)
