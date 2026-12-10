@@ -9,13 +9,12 @@
 // This class stores those weights and applies A0, A0^T and A0^T W A0 directly from them,
 // so that the pcg solver never needs the dense A0 (npix x size^2) nor
 // alpha0 = A0^T W A0 (size^2 x size^2).  Per pixel the work is a (2*xr)^2 bilinear form and
-// a rank-1 scatter on a working set of a few hundred KB, i.e. compute bound, instead of
-// streaming the 3 MB alpha0 of every star through memory at each CG iteration.
+// a rank-1 scatter.
 //
-// Implementation notes: the parameter grid is copied into a zero-padded buffer so that every
-// pixel uses the full window without edge tests (weights outside the grid are set to zero at
-// construction), and the kernels are templated on the window size NK = 2*xr so the inner loops
-// have compile-time trip counts (measured ~2x faster than runtime-sized loops).
+// The parameter grid is copied into a zero-padded buffer so that every pixel uses the full
+// window without edge tests (weights outside the grid are set to zero at construction), and
+// the kernels are templated on the window size NK = 2*xr so the inner loops have
+// compile-time trip counts.
 
 #include <pybind11/pybind11.h>
 #include <pybind11/numpy.h>
@@ -61,7 +60,7 @@ public:
         _i1.resize(_npix); _p1.resize(_npix); _nv.resize(_npix);
         _j1.resize(_npix); _q1.resize(_npix); _nu.resize(_npix);
 
-        // Same edge clipping as PixelGrid._unweighted_design.
+        // Clip the window at the grid edges.
         const std::int64_t* uip = ui.data();
         const std::int64_t* vip = vi.data();
         for (int j = 0; j < _npix; ++j) {
@@ -124,7 +123,7 @@ public:
         return t;
     }
 
-    // The dense A0 (npix x nparams, Fortran order), bitwise equal to the Python version.
+    // The dense A0 (npix x nparams, Fortran order).
     py::array_t<double, py::array::f_style> design() const
     {
         py::array_t<double, py::array::f_style> A({_npix, _nparams});

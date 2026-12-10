@@ -430,7 +430,7 @@ def test_pcg_solver():
     A0 = rng.normal(size=(npix, nparams))
     stars = _make_quadratic_stars(nstars, npix, nparams, rng, A0=A0)
 
-    # Use pixel coordinates with a 4th order polynomial and a linear color term, like Rubin.
+    # Use pixel coordinates with a 4th order polynomial and a linear color term.
     # The basis values then span many orders of magnitude (x^4 with x ~ 4000).
     results = {}
     for solver in ['scipy', 'cpp', 'pcg']:
@@ -532,70 +532,12 @@ def test_pcg_solver():
     scale = np.max(np.abs(ref.q))
     np.testing.assert_allclose(interp.q, ref.q, rtol=0, atol=1.e-10 * scale)
 
-    # Stars carrying a design cache instead of A, b (cf. PixelGrid cache_design=True) give
-    # the same answer: alpha = flux^2 alpha0, beta = flux (c - flux/sum(p) alpha0 p).
-    # Here b = sqrt(w) (data - model) with model = A0 p flux / sum(p), so we build a cache
-    # whose beta reproduces A^T b for the chosen flux and params.
-    def _cached_star(s, flux, params):
-        A0 = s.fit.A / flux
-        c = A0.T.dot(s.fit.b) + A0.T.dot(A0.dot(params)) * flux / np.sum(params)
-        cache = piff.pixelgrid.PixelGridDesignCache(
-            s.data, (0.,0.), nparams, None, None, A0.T.dot(A0), c, 0., npix,
-            np.zeros((0, nparams)), np.zeros(0), npix)
-        fit = piff.StarFit(params, flux=flux, A=None, b=None, design_cache=cache)
-        return piff.Star(s.data, fit)
-    cached = [_cached_star(s, flux, params) for s, flux, params in
-              zip(stars, rng.uniform(0.5, 2., nstars), rng.uniform(0.1, 1., (nstars, nparams)))]
-    for s, c in zip(stars, cached):
-        np.testing.assert_allclose(c.fit.alpha, s.fit.alpha, rtol=0,
-                                   atol=1.e-12 * np.max(np.abs(s.fit.alpha)))
-        np.testing.assert_allclose(c.fit.beta, s.fit.beta, rtol=0,
-                                   atol=1.e-12 * np.max(np.abs(s.fit.beta)))
-    # (initialize sets q from the stars' params, which are not zero here, so compare dq.)
-    interp = piff.BasisPolynomial(order=[4,4,1], keys=['x','y','color'], solver='pcg')
-    interp.initialize(cached)
-    q0 = interp.q.copy()
-    interp.solve(cached)
-    assert not interp.last_pcg_fallback
-    np.testing.assert_allclose(interp.q - q0, ref.q, rtol=0, atol=1.e-10 * scale)
-    # A mix of cached and explicit stars works too.
-    mixed = [c if i % 2 else s for i, (s, c) in enumerate(zip(stars, cached))]
-    interp = piff.BasisPolynomial(order=[4,4,1], keys=['x','y','color'], solver='pcg')
-    interp.initialize(mixed)
-    q0 = interp.q.copy()
-    interp.solve(mixed)
-    np.testing.assert_allclose(interp.q - q0, ref.q, rtol=0, atol=1.e-10 * scale)
-    # The direct solvers need the explicit A.
-    for solver in ['cpp', 'qr']:
-        interp = piff.BasisPolynomial(order=[4,4,1], keys=['x','y','color'], solver=solver)
-        interp.initialize(cached)
-        with np.testing.assert_raises(ValueError):
-            interp.solve(cached)
-    # Non-convergence with cached stars raises PCGFallbackNeeded rather than silently
-    # falling back (SimplePSF catches it and rebuilds the explicit matrices).
-    interp = piff.BasisPolynomial(order=[4,4,1], keys=['x','y','color'], solver='pcg',
-                                  pcg_max_iter=2)
-    interp.initialize(cached)
-    with np.testing.assert_raises(piff.basis_interp.PCGFallbackNeeded):
-        interp.solve(cached)
-    assert interp.last_pcg_fallback
-
 
 @timer
-def test_cache_design():
-    """PixelGrid(cache_design=True) must reproduce the explicit chisq / solve / reflux results.
+def test_design_cache():
+    """With solver='pcg', PixelGrid keeps each star's design in a PixelGridDesignCache.
+    It must reproduce the explicit chisq, A^T A, A^T b, reflux and solution.
     """
-    _check_cache_design(True)
-
-
-@timer
-def test_cache_design_separable():
-    """Same as test_cache_design for PixelGrid(cache_design='separable').
-    """
-    _check_cache_design('separable')
-
-
-def _check_cache_design(cache_design):
     import pickle
     rng = galsim.BaseDeviate(4321)
     # Stamps (32 pixels) bigger than the grid (15 x 0.5 = 7.5 -> maxuv = 4.0 = 8 pixels), so
@@ -613,12 +555,16 @@ def _check_cache_design(cache_design):
     img32 = galsim.Image(s.image, dtype=np.float32)
     stars[1] = piff.Star(s.data.withNew(image=img32), s.fit)
     mod_ref = piff.PixelGrid(0.5, 15, galsim.Lanczos(3), centered=False)
-    mod = piff.PixelGrid(0.5, 15, galsim.Lanczos(3), centered=False, cache_design=cache_design)
-    interp = piff.BasisPolynomial(order=1, solver='pcg')
-    psf_ref = piff.SimplePSF(mod_ref, interp)
-    psf = piff.SimplePSF(mod, interp)
+    mod = piff.PixelGrid(0.5, 15, galsim.Lanczos(3), centered=False)
+    psf_ref = piff.SimplePSF(mod_ref, piff.BasisPolynomial(order=1, solver='cpp'))
+    psf = piff.SimplePSF(mod, piff.BasisPolynomial(order=1, solver='pcg'))
     stars = psf_ref.initialize_flux_center(stars)
     stars = [mod_ref.initialize(s) for s in stars]
+    # SimplePSF turns the cache on for the pcg solver only.
+    psf_ref.initialize_params(stars)
+    psf.initialize_params(stars)
+    assert not mod_ref._use_design_cache
+    assert mod._use_design_cache
     # A fully masked star (masked after the initialization, which needs some pixels).
     s = make_gaussian_data(1.2, 0., 0., 100., du=0.5, noise=0.1, rng=rng, nside=nside)
     s = mod_ref.initialize(s)
@@ -631,9 +577,8 @@ def _check_cache_design(cache_design):
         s.fit.updateParams(p)
 
     def check_same(s_cached, s_ref, tol=1.e-8):
-        # Note: the explicit path draws the model in the image's dtype, so for a float32
-        # image its chisq and b carry float32 rounding, while the cache always uses doubles.
-        # Hence the looser tolerance for that star.
+        # The explicit path draws the model in the image's dtype, so for a float32 image its
+        # chisq and b carry float32 rounding, while the cache uses doubles.
         assert s_cached.fit.A is None
         assert s_cached.fit.b is None
         assert s_cached.fit.design_cache is not None
@@ -653,13 +598,13 @@ def _check_cache_design(cache_design):
         check_same(s_cached, s_ref, tol)
         print('chisq: ', s_ref.fit.chisq, s_cached.fit.chisq, s_ref.fit.dof)
 
-        # A flux change hits the same cache, and matches a fresh explicit calculation.
+        # A flux change uses the same cache.
         s2 = s_cached.withFlux(s_cached.fit.flux * 1.7)
         s2_cached = mod.chisq(s2)
         assert s2_cached.fit.design_cache is s_cached.fit.design_cache
         check_same(s2_cached, mod_ref.chisq(s2), tol)
 
-        # Reflux without drawing matches PSF.reflux.
+        # Reflux from the cache matches PSF.reflux.
         r_ref = psf_ref.reflux(s_ref)
         r = psf.reflux(s_cached)
         assert r.fit.design_cache is s_cached.fit.design_cache
@@ -668,11 +613,10 @@ def _check_cache_design(cache_design):
         assert r.fit.dof == r_ref.fit.dof
         assert r.fit.center == r_ref.fit.center
         print('reflux: ', r_ref.fit.flux, r.fit.flux, r_ref.fit.chisq, r.fit.chisq)
-        # And the next chisq after reflux still uses the cache.
         assert mod.chisq(r).fit.design_cache is s_cached.fit.design_cache
 
-        # Invalidation: a different center, new weights (addPoisson with a gain), or a new
-        # data object (flag_if) rebuild the cache, with the right answer.
+        # A different center, new weights (addPoisson with a gain), or a new data object
+        # (flag_if) rebuild the cache.
         s3 = piff.Star(s_cached.data, s_cached.fit.withNew(center=(0.1, -0.05)))
         s3_cached = mod.chisq(s3)
         assert s3_cached.fit.design_cache is not s_cached.fit.design_cache
@@ -687,8 +631,21 @@ def _check_cache_design(cache_design):
         assert s5_cached.fit.design_cache is not s_cached.fit.design_cache
         check_same(s5_cached, mod_ref.chisq(s5), tol)
 
+        # So does a model with a different grid.
+        mod2 = piff.PixelGrid(0.5, 15, galsim.Lanczos(5), centered=False)
+        mod2._use_design_cache = True
+        assert mod2.chisq(s_cached).fit.design_cache is not s_cached.fit.design_cache
+
         # The cache is not pickled.
         assert pickle.loads(pickle.dumps(s_cached)).fit.design_cache is None
+
+        # The cache is much smaller than the dense alpha0 it represents.
+        cache = s_cached.fit.design_cache
+        alpha0 = cache.alpha0
+        np.testing.assert_allclose(alpha0, s_ref.fit.alpha / float(s_ref.fit.flux)**2,
+                                   rtol=0, atol=1.e-12 * np.max(np.abs(alpha0)) + 1.e-300)
+        assert cache.has_alpha0
+        assert cache.nbytes < 2 * alpha0.nbytes
 
         # Explicit A, b on request (used by PixelGrid.fit), bitwise equal to the reference.
         s6 = mod.chisq(s_cached, _explicit=True)
@@ -701,36 +658,60 @@ def _check_cache_design(cache_design):
             np.testing.assert_array_equal(f.fit.params, f_ref.fit.params)
             np.testing.assert_array_equal(f.fit.params_var, f_ref.fit.params_var)
 
-    # A convert_func bypasses the cache (and gives the usual explicit A).
+    # A convert_func bypasses the cache.
     s = stars[2]
     s_conv = mod.chisq(s, convert_func=lambda prof: prof)
     assert s_conv.fit.A is not None
     s_conv_ref = mod_ref.chisq(s, convert_func=lambda prof: prof)
     np.testing.assert_array_equal(s_conv.fit.A, s_conv_ref.fit.A)
 
-    # centered=True ignores cache_design (with a warning), and gives the explicit A.
-    with CaptureLog(1) as cl:
-        mod_c = piff.PixelGrid(0.5, 15, galsim.Lanczos(3), centered=True, cache_design=True,
-                               logger=cl.logger)
-    assert 'ignored' in cl.output
-    mod_c_ref = piff.PixelGrid(0.5, 15, galsim.Lanczos(3), centered=True)
-    s = mod_c_ref.initialize(stars[2])
+    # centered=True does not use the cache.
+    mod_c = piff.PixelGrid(0.5, 15, galsim.Lanczos(3), centered=True)
+    mod_c._use_design_cache = True
+    s = mod_c.initialize(stars[2])
     sc = mod_c.chisq(s)
-    sc_ref = mod_c_ref.chisq(s)
     assert sc.fit.A is not None
-    np.testing.assert_array_equal(sc.fit.A, sc_ref.fit.A)
-    np.testing.assert_array_equal(sc.fit.b, sc_ref.fit.b)
     assert mod_c.reflux_from_cache(sc) is None
 
-    # The cache needs the pcg solver.
-    psf_bad = piff.SimplePSF(mod, piff.BasisPolynomial(order=1, solver='scipy'))
-    with np.testing.assert_raises(ValueError):
-        psf_bad.initialize_params(stars)
-    # But a non-basis interpolator is fine (it uses PixelGrid.fit, which is explicit).
-    psf_poly = piff.SimplePSF(mod, piff.Polynomial(order=0))
-    psf_poly.initialize_params(stars)
+    # The pcg solver on cached stars, on explicit stars and on a mix of both gives the same
+    # solution as the direct solver.  The direct solvers refuse cached stars.
+    cached = [mod.chisq(s) for s in stars]
+    explicit = [mod.chisq(s, _explicit=True) for s in stars]
+    mixed = [c if i % 2 else e for i, (c, e) in enumerate(zip(cached, explicit))]
+    ref = piff.BasisPolynomial(order=0, solver='cpp')
+    ref.initialize(explicit)
+    dq_ref = -ref.q
+    ref.solve(explicit)
+    dq_ref += ref.q
+    scale = np.max(np.abs(ref.q))
+    for sl in [cached, explicit, mixed]:
+        interp = piff.BasisPolynomial(order=0, solver='pcg', pcg_precond_nstars=2)
+        interp.initialize(sl)
+        interp.solve(sl)
+        assert not interp.last_pcg_fallback
+        # (1e-7 rather than 1e-8 because of the float32 star, cf. check_same.)
+        np.testing.assert_allclose(interp.q, ref.q, rtol=0, atol=1.e-7 * scale)
+    for solver in ['cpp', 'qr']:
+        interp = piff.BasisPolynomial(order=0, solver=solver)
+        interp.initialize(cached)
+        with np.testing.assert_raises(ValueError):
+            interp.solve(cached)
+    # If pcg does not converge on cached stars, it raises PCGFallbackNeeded, and SimplePSF
+    # then runs the direct solver on the explicit A, b.
+    interp = piff.BasisPolynomial(order=0, solver='pcg', pcg_tol=0., pcg_max_iter=1)
+    interp.initialize(cached)
+    with np.testing.assert_raises(piff.basis_interp.PCGFallbackNeeded):
+        interp.solve(cached)
+    assert interp.last_pcg_fallback
+    psf_fb = piff.SimplePSF(mod, interp)
+    psf_fb.initialize_params(stars)
+    q0 = interp.q.copy()
+    with CaptureLog() as cl:
+        psf_fb.single_iteration(cached, cl.logger, None, None)
+    assert 'falling back to the direct solver' in cl.output
+    np.testing.assert_allclose(interp.q - q0, dq_ref, rtol=0, atol=1.e-12 * scale)
 
-    # A full fit (with outlier rejection) gives the same PSF as the explicit path, with the
+    # A full fit (with outlier rejection) gives the same PSF with pcg as with cpp, with the
     # same iterations and outlier decisions.  The stars have no gain, so the weights are
     # constant and the caches survive the whole fit.
     stars = []
@@ -745,32 +726,69 @@ def _check_cache_design(cache_design):
     stars[5] = make_gaussian_data(1.6, 0., 0., 500., noise=0.1, du=0.5, fpu=0.25, fpv=0.5,
                                   rng=rng, nside=nside)
     results = {}
-    for cache in [False, cache_design]:
-        mod = piff.PixelGrid(0.5, 15, galsim.Lanczos(3), centered=False, cache_design=cache)
-        # (A small pcg_precond_nstars so the subset preconditioner is exercised.)
-        interp = piff.BasisPolynomial(order=1, keys=['u','v'], solver='pcg',
+    for solver in ['cpp', 'pcg']:
+        mod = piff.PixelGrid(0.5, 15, galsim.Lanczos(3), centered=False)
+        # (A small pcg_precond_nstars so the subset preconditioner is used.)
+        interp = piff.BasisPolynomial(order=1, keys=['u','v'], solver=solver,
                                       pcg_precond_nstars=5)
         outliers = piff.ChisqOutliers(nsigma=4, max_remove=1)
         psf = piff.SimplePSF(mod, interp, outliers=[outliers], max_iter=10)
         with CaptureLog(2) as cl:
             psf.fit(stars, logger=cl.logger)
         assert 'did not converge' not in cl.output
-        print('cache_design=%s: niter=%d nremoved=%d chisq=%f dof=%d' % (
-            cache, psf.niter, psf.nremoved, psf.chisq, psf.dof))
+        print('%s: niter=%d nremoved=%d chisq=%f dof=%d' % (
+            solver, psf.niter, psf.nremoved, psf.chisq, psf.dof))
         # No cache is left on the stars after the fit.
         assert all(s.fit.design_cache is None for s in psf.stars)
-        assert all((s.fit.A is None) == bool(cache) for s in psf.stars if not s.is_flagged)
+        assert all((s.fit.A is None) == (solver == 'pcg')
+                   for s in psf.stars if not s.is_flagged)
         target = make_gaussian_data(1.05, 0., 0., 100., du=0.5, fpu=0.5, fpv=0.5, nside=nside)
-        results[cache] = (psf.drawStar(target).image.array, psf.interp.q.copy(), psf.niter,
-                          psf.nremoved, [s.is_flagged for s in psf.stars], psf.chisq, psf.dof)
+        results[solver] = (psf.drawStar(target).image.array, psf.interp.q.copy(), psf.niter,
+                           psf.nremoved, [s.is_flagged for s in psf.stars], psf.chisq, psf.dof)
     assert psf.nremoved >= 1
-    res = results[cache_design]
-    np.testing.assert_allclose(res[0], results[False][0], rtol=1.e-7)
-    scale = np.max(np.abs(results[False][1]))
-    np.testing.assert_allclose(res[1], results[False][1], rtol=0, atol=1.e-8*scale)
-    assert res[2:5] == results[False][2:5]
-    np.testing.assert_allclose(res[5], results[False][5], rtol=1.e-8)
-    assert res[6] == results[False][6]
+    res, ref = results['pcg'], results['cpp']
+    np.testing.assert_allclose(res[0], ref[0], rtol=1.e-7)
+    scale = np.max(np.abs(ref[1]))
+    np.testing.assert_allclose(res[1], ref[1], rtol=0, atol=1.e-8*scale)
+    assert res[2:5] == ref[2:5]
+    np.testing.assert_allclose(res[5], ref[5], rtol=1.e-8)
+    assert res[6] == ref[6]
+
+
+def _design_python(mod, uwt, vwt, ui, vi):
+    """Reference fill of the PixelGrid design matrix from its separable factors.
+    """
+    npix = len(ui)
+    A = np.zeros((npix, mod._nparams), dtype=float, order='F')
+    xr = uwt.shape[1] // 2
+    col_index = np.arange(mod._nparams).reshape(mod.size, mod.size)
+    uvwt = uwt[:, np.newaxis, :] * vwt[:, :, np.newaxis]
+    for i in range(npix):
+        # i1:i2, j1:j2 are the grid rows, columns of the window; p1:p2, q1:q2 the
+        # corresponding ranges of vwt, uwt, after clipping at the grid edges.
+        i1 = vi[i] - xr + mod._origin + 1
+        i2 = vi[i] + xr + mod._origin + 1
+        p1, p2 = 0, 2*xr
+        if i1 < 0:
+            p1 = -i1
+            i1 = 0
+        if i2 > mod.size:
+            p2 -= i2 - mod.size
+            i2 = mod.size
+        j1 = ui[i] - xr + mod._origin + 1
+        j2 = ui[i] + xr + mod._origin + 1
+        q1, q2 = 0, 2*xr
+        if j1 < 0:
+            q1 = -j1
+            j1 = 0
+        if j2 > mod.size:
+            q2 -= j2 - mod.size
+            j2 = mod.size
+        if i2 <= i1 or j2 <= j1:
+            continue  # Pixel outside the support of the grid.
+        cols = col_index[i1:i2, j1:j2]
+        A[i, cols.ravel()] = uvwt[i, p1:p2, q1:q2].ravel()
+    return A
 
 
 @timer
@@ -797,9 +815,8 @@ def test_separable_design():
         v = v - v0
         flux_scaling = s.data.pixel_area / mod.pixel_area
         uwt, vwt, ui, vi = mod._design_factors(u, v, flux_scaling)
-        A_py = mod._unweighted_design_python(uwt, vwt, ui, vi)
+        A_py = _design_python(mod, uwt, vwt, ui, vi)
         A_cpp = mod._unweighted_design(u, v, flux_scaling)
-        # The C++ fill is bitwise the Python fill.
         np.testing.assert_array_equal(A_cpp, A_py)
         assert A_cpp.flags['F_CONTIGUOUS']
         assert np.any(np.all(A_py == 0, axis=1))  # some rows outside the support
@@ -855,7 +872,7 @@ def test_separable_design():
     data, weight, u, v = s.data.getDataVector()
     u0, v0 = s.fit.center
     uwt, vwt, ui, vi = mod2._design_factors(u - u0, v - v0, 1.)
-    A_py = mod2._unweighted_design_python(uwt, vwt, ui, vi)
+    A_py = _design_python(mod2, uwt, vwt, ui, vi)
     d = SeparableDesign(uwt, vwt, ui, vi, weight, mod2.size, mod2._origin)
     assert d.nk == 34
     np.testing.assert_array_equal(d.design(), A_py)
@@ -864,34 +881,13 @@ def test_separable_design():
     np.testing.assert_allclose(d.apply_alpha(p), alpha0.dot(p), rtol=1.e-12,
                                atol=1.e-12 * np.max(np.abs(alpha0.dot(p))))
 
-    # Option validation and the cache classes.
-    with np.testing.assert_raises(ValueError):
-        piff.PixelGrid(0.3, 17, cache_design='bogus')
-    mod_a = piff.PixelGrid(0.3, 17, galsim.Lanczos(5), centered=False, cache_design='alpha')
-    mod_s = piff.PixelGrid(0.3, 17, galsim.Lanczos(5), centered=False, cache_design='separable')
-    assert mod_a._cache_design == 'alpha'
-    assert mod_s._cache_design == 'separable'
-    assert 'cache_design' not in mod_s.kwargs
-    sa = mod_a.chisq(stars[0])
-    ss = mod_s.chisq(stars[0])
-    assert isinstance(ss.fit.design_cache, piff.pixelgrid.SeparablePixelGridDesignCache)
-    assert not isinstance(sa.fit.design_cache, piff.pixelgrid.SeparablePixelGridDesignCache)
-    assert ss.fit.design_cache.nbytes < sa.fit.design_cache.nbytes / 5
-    np.testing.assert_allclose(ss.fit.design_cache.alpha0, sa.fit.design_cache.alpha0,
-                               rtol=0, atol=1.e-12 * np.max(np.abs(sa.fit.design_cache.alpha0)))
-    np.testing.assert_allclose(ss.fit.chisq, sa.fit.chisq, rtol=1.e-10)
-    # A model with a different cache mode does not accept the other's cache.
-    assert not ss.fit.design_cache.is_valid_for(ss, mod_a._cache_signature)
-    assert mod_a.chisq(ss).fit.design_cache is not ss.fit.design_cache
-
-    # pcg_precond_nstars: config parsing and kwargs (only written when non-default).
+    # pcg_precond_nstars: config parsing and kwargs.
     config = {'type': 'BasisPolynomial', 'order': 1, 'solver': 'pcg', 'pcg_precond_nstars': 7}
     interp = piff.Interp.process(config)
     assert interp.pcg_precond_nstars == 7
     assert interp.kwargs['pcg_precond_nstars'] == 7
     interp = piff.BasisPolynomial(order=1, solver='pcg')
     assert interp.pcg_precond_nstars == 50
-    assert 'pcg_precond_nstars' not in interp.kwargs
 
 
 @timer
@@ -1613,34 +1609,24 @@ def test_single_image():
                                    test_star_solver[i].image.array,
                                    rtol=1.e-7)
 
-    # The cached design path (PixelGrid cache_design=True with the pcg solver) gives the same
-    # PSF as the explicit pcg run, with the same iterations and outlier decisions.
-    config['psf']['interp']['solver'] = 'pcg'
+    # With centered=False, pcg uses the design cache.  It gives the same PSF as cpp, with the
+    # same iterations and outlier decisions.
     config['psf']['model']['centered'] = False
     config['psf']['outliers'] = {'type': 'Chisq', 'nsigma': 4, 'max_remove': 0.05}
     results = {}
-    for cache in [False, True, 'separable']:
-        config['psf']['model']['cache_design'] = cache
+    for solver in ['cpp', 'pcg']:
+        config['psf']['interp']['solver'] = solver
         piff.piffify(config)
         psf = piff.read(psf_file)
-        assert 'cache_design' not in psf.model.kwargs  # Not part of the file format.
-        results[cache] = (psf.drawStar(target_star).image.array, psf.interp.q.copy(),
-                          psf.niter, psf.nremoved, psf.chisq, psf.dof)
-    # (The pcg solver stops at a 1e-12 relative residual, so two runs with different rounding
-    # in the operator agree to ~1e-8 of the peak, not bitwise.)
-    peak = np.max(np.abs(results[False][0]))
-    scale = np.max(np.abs(results[False][1]))
-    for cache in [True, 'separable']:
-        np.testing.assert_allclose(results[cache][0], results[False][0], rtol=0, atol=1.e-7*peak)
-        np.testing.assert_allclose(results[cache][1], results[False][1], rtol=0, atol=1.e-6*scale)
-        assert results[cache][2:4] == results[False][2:4]
-        np.testing.assert_allclose(results[cache][4], results[False][4], rtol=1.e-8)
-        assert results[cache][5] == results[False][5]
-    # The cache needs the pcg solver.
-    config['psf']['interp']['solver'] = 'cpp'
-    with np.testing.assert_raises(ValueError):
-        piff.piffify(config)
-    del config['psf']['model']['cache_design']
+        results[solver] = (psf.drawStar(target_star).image.array, psf.interp.q.copy(),
+                           psf.niter, psf.nremoved, psf.chisq, psf.dof)
+    peak = np.max(np.abs(results['cpp'][0]))
+    scale = np.max(np.abs(results['cpp'][1]))
+    np.testing.assert_allclose(results['pcg'][0], results['cpp'][0], rtol=0, atol=1.e-7*peak)
+    np.testing.assert_allclose(results['pcg'][1], results['cpp'][1], rtol=0, atol=1.e-6*scale)
+    assert results['pcg'][2:4] == results['cpp'][2:4]
+    np.testing.assert_allclose(results['pcg'][4], results['cpp'][4], rtol=1.e-8)
+    assert results['pcg'][5] == results['cpp'][5]
     del config['psf']['model']['centered']
     del config['psf']['outliers']
 

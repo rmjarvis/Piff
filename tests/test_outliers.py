@@ -265,6 +265,148 @@ def test_mad():
     assert outliers2.kwargs == outliers.kwargs
 
 @timer
+def test_sizemag():
+    """Test the size-magnitude outlier class
+    """
+    rng = np.random.RandomState(1234)
+    nstars = 300
+    psf_sigma = 0.8  # arcsec
+
+    class FakePSF(object):
+        # The model is a round Gaussian of fixed size, drawn on the star's stamp.
+        def drawStar(self, star):
+            prof = galsim.Gaussian(sigma=psf_sigma).withFlux(star.flux)
+            image = star.image.copy()
+            prof.drawImage(image, method='no_pixel', center=star.image_pos)
+            return piff.Star(star.data.withNew(image=image), star.fit)
+
+    def make_stars(sizes, fluxes, reserve=()):
+        stars = []
+        for i, (size, flux) in enumerate(zip(sizes, fluxes)):
+            star = piff.Star.makeTarget(x=20.0, y=20.0, scale=0.2, stamp_size=31,
+                                        properties=dict(is_reserve=(i in reserve)))
+            image = star.image.copy()
+            galsim.Gaussian(sigma=size).withFlux(flux).drawImage(
+                image, method='no_pixel', center=star.image_pos)
+            stars.append(piff.Star(star.data.withNew(image=image),
+                                   piff.StarFit(params=None, flux=flux, chisq=1., dof=1)))
+        return stars
+
+    # Sizes scattered by 1% at the bright end, 4% at the faint end (cf. RTN-126), plus a few
+    # extended objects (galaxies, binaries) at 15-30% larger than the PSF.
+    mags = rng.uniform(17, 22, nstars)
+    fluxes = 10**(-0.4 * (mags - 30))
+    scatter = 0.01 + 0.03 * (mags - 17) / 5
+    sizes = psf_sigma * np.sqrt(1 + scatter * rng.normal(size=nstars))
+    bad = [3, 50, 77, 150, 299]
+    sizes[bad] = psf_sigma * np.sqrt([1.3, 1.2, 1.15, 1.25, 1.3])
+    stars = make_stars(sizes, fluxes)
+    psf = FakePSF()
+
+    outliers = piff.SizeMagOutliers(nsigma=4)
+    stars2, nremoved = outliers.removeOutliers(stars, psf=psf)
+    flagged = [i for i, s in enumerate(stars2) if s.is_flagged]
+    print('SizeMag nsigma=4: flagged = ', flagged)
+    assert set(bad) <= set(flagged)
+    assert nremoved == len(flagged)
+    assert nremoved <= len(bad) + 3
+
+    # The envelope follows the magnitude-dependent scatter: at 3 sigma, ~0.3% of the clean
+    # stars are flagged.
+    stars3, nremoved3 = piff.SizeMagOutliers(nsigma=3).removeOutliers(stars, psf=psf)
+    assert len(bad) <= nremoved3 <= len(bad) + 6
+
+    # T_star is cached on the StarData, so a second pass gives the same answer.
+    stars4, nremoved4 = piff.SizeMagOutliers(nsigma=4).removeOutliers(stars, psf=psf)
+    assert nremoved4 == nremoved
+
+    # max_remove keeps the worst ones.
+    stars5, nremoved5 = piff.SizeMagOutliers(nsigma=4, max_remove=2).removeOutliers(stars, psf=psf)
+    assert nremoved5 == 2
+    flagged5 = [i for i, s in enumerate(stars5) if s.is_flagged]
+    assert set(flagged5) <= {3, 299, 150, 50}
+
+    # upper_only: a compact object (smaller than the PSF) is not flagged.
+    sizes6 = sizes.copy()
+    sizes6[10] = psf_sigma * np.sqrt(0.8)
+    stars6 = make_stars(sizes6, fluxes)
+    s6, _ = piff.SizeMagOutliers(nsigma=4).removeOutliers(stars6, psf=psf)
+    assert s6[10].is_flagged
+    s6u, _ = piff.SizeMagOutliers(nsigma=4, upper_only=True).removeOutliers(stars6, psf=psf)
+    assert not s6u[10].is_flagged
+
+    # Reserve stars are flagged with the same envelope but do not count in nremoved.
+    stars7 = make_stars(sizes, fluxes, reserve=[3, 50])
+    s7, n7 = piff.SizeMagOutliers(nsigma=4).removeOutliers(stars7, psf=psf)
+    assert s7[3].is_flagged and s7[50].is_flagged
+    assert n7 == nremoved - 2
+
+    # Too few stars: nothing is done.
+    s8, n8 = piff.SizeMagOutliers(nsigma=4, min_per_bin=30).removeOutliers(stars[:20], psf=psf)
+    assert n8 == 0
+
+    # Errors
+    np.testing.assert_raises(ValueError, piff.SizeMagOutliers, nsigma=-1)
+    np.testing.assert_raises(ValueError, piff.SizeMagOutliers, min_per_bin=1)
+    np.testing.assert_raises(TypeError, outliers.removeOutliers, stars)
+    assert piff.SizeMagOutliers.needs_psf
+    assert not piff.MADOutliers.needs_psf and not piff.ChisqOutliers.needs_psf
+
+    # Config, write and read
+    config = [{'type': 'MAD', 'nsigma': 4, 'max_remove': 0.05},
+              {'type': 'SizeMag', 'nsigma': 3, 'min_per_bin': 25}]
+    handlers = piff.Outliers.process(config)
+    assert isinstance(handlers[1], piff.SizeMagOutliers)
+    assert handlers[1].nsigma == 3 and handlers[1].min_per_bin == 25
+    filename = os.path.join('output', 'sizemag_outliers.fits')
+    with piff.writers.FitsWriter.open(filename) as w:
+        piff.Outliers.write_all(w, 'outliers', handlers)
+    with piff.readers.FitsReader.open(filename) as r:
+        handlers2 = piff.Outliers.read_all(r, 'outliers')
+    assert isinstance(handlers2[1], piff.SizeMagOutliers)
+    assert handlers2[1].kwargs == handlers[1].kwargs
+
+
+@timer
+def test_sizemag_fit():
+    """SizeMag inside a full SimplePSF fit flags the wide stars.
+    """
+    rng = np.random.RandomState(5678)
+    nstars = 120
+    image = galsim.ImageF(1024, 1024, scale=0.2)
+    psf_prof = galsim.Gaussian(sigma=0.8)
+    # Stars on a grid (with a small jitter) so that no stamp contains a neighbour: blends are
+    # (rightly) flagged by SizeMag too.
+    grid = np.arange(12) * 80. + 70.
+    xs = np.tile(grid, 10)[:nstars] + rng.uniform(-5, 5, nstars)
+    ys = np.repeat(grid[:10], 12)[:nstars] + rng.uniform(-5, 5, nstars)
+    fluxes = 10**rng.uniform(4, 5.5, nstars)
+    bad = [5, 17, 60]
+    for i, (x, y, f) in enumerate(zip(xs, ys, fluxes)):
+        prof = psf_prof if i not in bad else galsim.Convolve(psf_prof, galsim.Gaussian(sigma=0.5))
+        prof.withFlux(f).drawImage(image, center=galsim.PositionD(x, y), add_to_image=True)
+    noise = 10.
+    image.addNoise(galsim.GaussianNoise(rng=galsim.BaseDeviate(1), sigma=noise))
+    weight = image.copy(); weight.fill(1. / noise**2)
+    stars = [piff.Star.makeTarget(x=x, y=y, scale=0.2, stamp_size=21) for x, y in zip(xs, ys)]
+    stars = [piff.Star(s.data.withNew(image=image[s.image.bounds].copy(),
+                                      weight=weight[s.image.bounds].copy()), None)
+             for s in stars]
+    config = {'type': 'Simple',
+              'model': {'type': 'PixelGrid', 'scale': 0.2, 'size': 15, 'centered': False},
+              'interp': {'type': 'BasisPolynomial', 'order': 1},
+              'outliers': {'type': 'SizeMag', 'nsigma': 4},
+              'max_iter': 6}
+    psf = piff.PSF.process(config)
+    wcs = {0: galsim.PixelScale(0.2)}
+    psf.fit(stars, wcs, None)
+    flagged = [i for i, s in enumerate(psf.stars) if s.is_flagged]
+    print('flagged in fit: ', flagged)
+    assert set(bad) <= set(flagged)
+    assert len(flagged) <= len(bad) + 3
+
+
+@timer
 def test_base():
     """Test Outliers base class
     """

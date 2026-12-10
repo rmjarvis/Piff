@@ -173,12 +173,11 @@ class SimplePSF(PSF):
             self.quadratic_chisq = False
             self.degenerate_points = False
 
-        # PixelGrid(cache_design=True) stars carry no explicit design matrix, which only the
-        # pcg solver can handle.
-        if (self.quadratic_chisq and getattr(self.model, '_cache_design', False)
-                and getattr(self.interp, 'solver', None) != 'pcg'):
-            raise ValueError("PixelGrid(cache_design=True) requires BasisPolynomial(solver='pcg'), "
-                             "not solver=%r" % self.interp.solver)
+        # The pcg solver only needs A^T A and A^T b, which a PixelGrid model can then compute
+        # from a per-star design cache instead of building A and b.
+        if hasattr(self.model, '_use_design_cache'):
+            self.model._use_design_cache = (self.quadratic_chisq and
+                                            getattr(self.interp, 'solver', None) == 'pcg')
 
         return stars, nremoved
 
@@ -238,9 +237,8 @@ class SimplePSF(PSF):
             self.interp.solve(use_stars, logger=logger,
                               transform_params=self.model.transform_params, **solve_kwargs)
         except PCGFallbackNeeded as e:
-            # The stars only carry a design cache (PixelGrid cache_design=True).  Build the
-            # explicit design matrices and run the direct solver on them, exactly as the pcg
-            # solver would have done on its own otherwise.
+            # The stars only carry a design cache: build their explicit A, b for the
+            # direct solver.
             logger.warning("%s  Rebuilding the explicit design matrices and falling back to "
                            "the direct solver.", e)
             explicit_stars = [self.model.chisq(s, logger=logger, _explicit=True)
@@ -266,8 +264,8 @@ class SimplePSF(PSF):
     def reflux(self, star, logger=None):
         """Fit the PSF to the star's data, varying only the flux (and center, if it is free).
 
-        Same as PSF.reflux, except that a star carrying a valid design cache (cf.
-        PixelGrid(cache_design=True)) is refluxed from the cache without drawing the model.
+        Same as PSF.reflux, except that when the model uses a design cache (cf.
+        PixelGridDesignCache), the flux is computed from it without drawing the model.
 
         :param star:        A Star instance
         :param logger:      A logger object for logging debug info. [default: None]
