@@ -65,6 +65,7 @@ class RawImageData:
     base: dict
     mask: np.ndarray | None = None
     sky: float | str | galsim.Image | None = None
+    gain: float | None = None
 
     def __post_init__(self):
         # Copy one object graph so nested config references stay connected inside the job.
@@ -239,10 +240,13 @@ class InputFiles(Input):
     ASDF files don't seem to have a standard location, so you must specify the WCS
     explicitly with an input.wcs field.
 
-    The two required fields in the input dict are:
+    Basic Usage
+    -----------
+
+    The two fields in the input dict that are normally required are:
 
         :image_file_name:   The file name(s) of the input image(s).
-        :cat_file_name:     The file name(s) of the input catalog(s).
+        :cat_file_name:     The file name(s) of the input catalog(s), unless using detect.
 
     There are a number of ways to specify these file names.
 
@@ -281,6 +285,30 @@ class InputFiles(Input):
         types that are valid here.
 
             `https://github.com/GalSim-developers/GalSim/wiki/Config-Values`_
+
+    Object Detection
+    ----------------
+
+    If you don't have an input catalog, you can omit ``cat_file_name`` and instead have Piff
+    do the detection for you. So far, we only have a single implemented `Detect` algorithm,
+    called `SEPDetect`, which is to use the ``sep`` Python package.::
+
+        input:
+            image_file_name:
+                [...]
+
+            detect:
+                type: sep
+                threshold: 4
+                min_area: 4
+                fwhm_pixels: 2
+
+    See `SEPDetect` for more details about these options. The above numbers are the defaults.
+    Detection uses the sky-subtracted image and finalized weight map after applying any
+    adjustments like ``invert_weight`` and ``remove_signal_from_weight``.
+
+    Specifying SEDs
+    ---------------
 
     For chromatic PSF fitting, you must define the SED of each star in one of the
     following ways:
@@ -349,6 +377,9 @@ class InputFiles(Input):
     the units to use for the wavelengths and flux values in the SED file.  For SED files
     that are FITS tables, you may also want to set ``sed_wave_key`` and ``sed_flux_key`` to
     specify which columns correspond to the wave and flux arrays.
+
+    Other Parameters
+    ----------------
 
     There are many other optional parameters, which help govern how the input files are
     read or interpreted:
@@ -511,8 +542,11 @@ class InputFiles(Input):
     _type_name = 'Files'
     _req_params = {
         'image_file_name': str,
-        'cat_file_name': str,
     }
+    _single_params = [{
+        'cat_file_name': str,
+        'detect': dict,
+    }]
     _opt_params = {
         'dir': str,
         'chipnum': int,
@@ -594,6 +628,12 @@ class InputFiles(Input):
             raise ValueError("Specify only one gain source: gain, gain_col, or "
                              "gain_file_name/gain_ext.")
 
+        # Validate keys before expanding filenames. Values are parsed later.
+        galsim.config.CheckAllParams(config, req=req, opt=opt, single=self._single_params,
+                                     ignore=ignore)
+        if 'detect' in config and ('sky_col' in config or 'gain_col' in config):
+            raise ValueError('Detection cannot supply sky_col or gain_col for calibration')
+
         # Index GalSim lists and sequences by input image rather than by star.
         base['index_key'] = 'image_num'
 
@@ -644,9 +684,7 @@ class InputFiles(Input):
 
         # Turn literal science filenames and glob patterns into ordered lists. Config
         # dictionaries remain unevaluated and require the image count to be known already.
-        if 'image_file_name' not in config:
-            raise TypeError('Parameter image_file_name is required')
-        elif isinstance(config['image_file_name'], list):
+        if isinstance(config['image_file_name'], list):
             image_list = config['image_file_name']
             if len(image_list) == 0:
                 raise ValueError("image_file_name may not be an empty list")
@@ -706,22 +744,20 @@ class InputFiles(Input):
 
         # Catalog filenames also accept explicit lists, literal names, glob patterns, or
         # per-image config dictionaries. None skips catalog loading when restoring stars.
-        if 'cat_file_name' not in config:
-            raise TypeError('Parameter cat_file_name is required')
-        elif isinstance(config['cat_file_name'], list):
-            cat_list = config['cat_file_name']
+        cat_file_name = config.get('cat_file_name')
+        if isinstance(cat_file_name, list):
+            cat_list = cat_file_name
             if len(cat_list) == 0:
                 raise ValueError("cat_file_name may not be an empty list")
             if dir is not None:
                 cat_list = [os.path.join(dir, n) for n in cat_list]
-        elif isinstance(config['cat_file_name'], str):
-            cat_file_name = config['cat_file_name']
+        elif isinstance(cat_file_name, str):
             if dir is not None:
                 cat_file_name = os.path.join(dir, cat_file_name)
             cat_list = sorted(glob.glob(cat_file_name))
             if len(cat_list) == 0:
                 raise ValueError("No files found corresponding to "+config['cat_file_name'])
-        elif not isinstance(config['cat_file_name'], (dict, type(None))):
+        elif not isinstance(cat_file_name, (dict, type(None))):
             raise ValueError("cat_file_name should be either a dict or a string")
 
         # Pair catalogs with science images, or reuse a single catalog for every image.
@@ -737,9 +773,6 @@ class InputFiles(Input):
 
         self.nimages = nimages
 
-        # Just check that optional parameters are valid without parsing them.
-        # Most of the opt params will be parsed in later stages.
-        galsim.config.CheckAllParams(config, req=req, opt=opt, ignore=ignore)
         self.config = galsim.config.CleanConfig(config)
         self.base = galsim.config.CleanConfig(base)
         self.metadata_list = None
@@ -754,7 +787,7 @@ class InputFiles(Input):
     def load_image(self, data, logger):
         """Load the main image.
 
-        Input data: image_num, config, base.
+        Input data: image_num, config, base
         This function sets: image
 
         The image includes a header and wcs as appropriate. It is also stored in
@@ -773,7 +806,7 @@ class InputFiles(Input):
     def load_weight(self, data, logger):
         """Load an optional weight image.
 
-        Input data: image_num, config, base.
+        Input data: image_num, config, base
         This function sets: weight
 
         This loads the raw weight image, which may or may not be in the eventual inverse
@@ -796,11 +829,14 @@ class InputFiles(Input):
                              kwargs['image_file_name'])
 
     def load_gain(self, data, logger):
-        """Load an optional per-pixel gain map.
+        """Load an optional scalar gain or per-pixel gain map.
 
-        Input data: image_num, config, base.
-        This function sets: gain_image
+        Input data: image_num, image, config, base
+        This function sets: gain, gain_image
         """
+        if 'gain' in data.config:
+            gain = galsim.config.ParseValue(data.config, 'gain', data.base, (float, str))[0]
+            data.gain = self._handle_depr_image_value(gain, data.image.header, 'gain', logger)
         kwargs = self._parse_params(data, {
             'gain_file_name': None,
             'gain_ext': None,
@@ -818,8 +854,8 @@ class InputFiles(Input):
     def build_mask(self, data, logger):
         """Build a mask of which pixels Piff should not use.
 
-        Input data: image_num, image, weight, gain_image, config, base.
-        This function sets: mask, and may update image.
+        Input data: image_num, image, weight, gain_image, config, base
+        This function sets: mask, and may update image
 
         The mask comes from several sources in the default implementation:
         1. A badpix image if one is specified.
@@ -894,7 +930,7 @@ class InputFiles(Input):
     def subtract_sky(self, data, logger):
         """Load or estimate the image-level sky and subtract it from the science image.
 
-        Input data: image_num, image, mask, config, base.
+        Input data: image_num, image, mask, config, base
         This function sets: sky, and updates: image
 
         The sky is retained for later calculations, which may use it.
@@ -935,9 +971,9 @@ class InputFiles(Input):
     def finalize_weight(self, data, logger):
         """Finish building the weight image based on all the ancillary data.
 
-        Input data: image_num, image, weight, gain_image, mask, image_pos, extra_props,
-                    config, base.
-        This function sets or updates: weight, and may update mask, extra_props
+        Input data: image_num, image, weight, gain, gain_image, mask, image_pos, extra_props,
+                    config, base
+        This function sets or updates: weight, and may update gain, mask, extra_props
 
         This finishes the calculation of the weight image, converting it to an inverse
         variance weight if necessary and removing any contribution from the signal's
@@ -979,9 +1015,13 @@ class InputFiles(Input):
             elif 'gain' in data.extra_props:
                 gain = np.mean(data.extra_props['gain'])
                 data.weight, _ = self._removeSignalFromWeight(signal, data.weight, gain=gain)
+            elif data.gain is not None:
+                data.weight, _ = self._removeSignalFromWeight(signal, data.weight, gain=data.gain)
             else:
                 data.weight, gain = self._removeSignalFromWeight(signal, data.weight)
-                data.extra_props['gain'] = np.array([gain] * len(data.image_pos), dtype=float)
+                data.gain = gain
+                if data.image_pos is not None:
+                    data.extra_props['gain'] = np.full(len(data.image_pos), gain, dtype=float)
                 logger.info("Empirically determined gain = %f", gain)
             logger.verbose("Removed signal from weight image.")
             data.mask |= data.weight.array == 0
@@ -1003,14 +1043,46 @@ class InputFiles(Input):
         data.image.wcs = self.wcs_list[data.image_num]
 
     def load_catalog(self, data, logger):
-        """Load star positions and properties.
+        """Load star positions and properties when cat_file_name is present.
 
-        Input data: image_num, image, config, base.
+        Input data: image_num, image, gain, config, base
         This function sets: image_pos, extra_props
         """
+        if 'cat_file_name' not in data.config:
+            return
         params = self._parse_params(data, {
             'cat_file_name': None,
             'cat_ext': None,
+        })
+        cat_file_name = params['cat_file_name']
+        if cat_file_name is None:
+            # This is possible e.g. when loading images into an existing list of star instances.
+            logger.info("Not reading input catalog.")
+            data.image_pos = data.extra_props = None
+            return
+
+        logger.info("Reading input catalog %s.", cat_file_name)
+        cat = self.read_catalog(cat_file_name, params['cat_ext'])
+        self._process_catalog(data, cat, cat_file_name, logger)
+
+    def detect_objects(self, data, logger):
+        """Detect objects from the input image when detect is preset.
+
+        Input data: image_num, image, weight, gain, config, base
+        This function sets: image_pos, extra_props
+        """
+        if 'detect' not in data.config:
+            return
+
+        from .detect import Detect
+        cat = Detect.process(data.config['detect'], data.image, data.weight, data.base, logger)
+        self._process_catalog(data, cat, self.image_file_name[data.image_num], logger)
+
+    def _process_catalog(self, data, cat, reference_file_name, logger):
+        """Finish processing the catalog, either one loaded from a file or the result
+        of a detection step.
+        """
+        params = self._parse_params(data, {
             'x_col': 'x',
             'y_col': 'y',
             'ra_col': None,
@@ -1042,19 +1114,11 @@ class InputFiles(Input):
         config = data.config
         base = data.base
 
-        if params['cat_file_name'] is None:
-            # This is possible e.g. when loading images into an existing list of star instances.
-            logger.info("Not reading input catalog.")
-            data.image_pos = data.extra_props = None
-            return
-
-        # Read in the star catalog
-        logger.info("Reading input catalog %s.",params['cat_file_name'])
-        cat = self.read_catalog(params['cat_file_name'], params['cat_ext'])
-
-        gain = None
-        if 'gain' in config:
-            gain = galsim.config.ParseValue(config, 'gain', base, (float, str))[0]
+        # This string is just used for error messages so they read well either way.
+        if 'detect' in config:
+            catalog_name = "the detection catalog"
+        else:
+            catalog_name = reference_file_name
 
         satur = None
         if 'satur' in config:
@@ -1067,7 +1131,7 @@ class InputFiles(Input):
         if params['flag_col'] is not None:
             if params['flag_col'] not in cat.dtype.names:
                 raise ValueError("flag_col = %s is not a column in %s" %
-                                 (params['flag_col'], params['cat_file_name']))
+                                 (params['flag_col'], catalog_name))
             col = cat[params['flag_col']]
             if len(col.shape) == 2:
                 logger.info("Flag col (%s) is multidimensional.  Treating as an array of bool",
@@ -1094,7 +1158,7 @@ class InputFiles(Input):
         # Limit to nstars objects
         if params['nstars'] is not None and params['nstars'] < len(cat):
             logger.verbose("Limiting to %d objects for %s",
-                           params['nstars'], params['cat_file_name'])
+                           params['nstars'], reference_file_name)
             cat = cat[:params['nstars']]
 
         # Make the list of positions:
@@ -1103,10 +1167,10 @@ class InputFiles(Input):
                 raise ValueError("ra_col and dec_col are both required if one is provided.")
             if params['ra_col'] not in cat.dtype.names:
                 raise ValueError("ra_col = %s is not a column in %s" %
-                                 (params['ra_col'], params['cat_file_name']))
+                                 (params['ra_col'], catalog_name))
             if params['dec_col'] not in cat.dtype.names:
                 raise ValueError("dec_col = %s is not a column in %s" %
-                                 (params['dec_col'], params['cat_file_name']))
+                                 (params['dec_col'], catalog_name))
             logger.debug("Starting to make a list of positions from ra, dec")
             ra_values = cat[params['ra_col']]
             dec_values = cat[params['dec_col']]
@@ -1152,10 +1216,10 @@ class InputFiles(Input):
         else:
             if params['x_col'] not in cat.dtype.names:
                 raise ValueError("x_col = %s is not a column in %s" %
-                                 (params['x_col'], params['cat_file_name']))
+                                 (params['x_col'], catalog_name))
             if params['y_col'] not in cat.dtype.names:
                 raise ValueError("y_col = %s is not a column in %s" %
-                                 (params['y_col'], params['cat_file_name']))
+                                 (params['y_col'], catalog_name))
             x_values = cat[params['x_col']]
             y_values = cat[params['y_col']]
             logger.debug("Initially %d positions",len(x_values))
@@ -1173,16 +1237,16 @@ class InputFiles(Input):
             for col_name in params['property_cols']:
                 if col_name not in cat.dtype.names:
                     raise ValueError("Entry in property_cols = " +
-                                     "%s is not a column in %s"%(col_name,params['cat_file_name']))
+                                     "%s is not a column in %s" % (col_name, catalog_name))
                 extra_props[col_name] = cat[col_name]
 
         if params['sed_col'] is not None:
             if params['sed_col'] not in cat.dtype.names:
                 raise ValueError("sed_col = %s is not a column in %s" %
-                                 (params['sed_col'], params['cat_file_name']))
+                                 (params['sed_col'], catalog_name))
             sed_map = None
             if params['sed_file_name'] is not None:
-                sed_map = self._read_sed_mapping(params['sed_file_name'], params['cat_file_name'])
+                sed_map = self._read_sed_mapping(params['sed_file_name'], reference_file_name)
             sed_file_name_values = []
             for sed_label in cat[params['sed_col']]:
                 if sed_map is not None:
@@ -1195,7 +1259,7 @@ class InputFiles(Input):
                 else:
                     params['sed_file_name'] = sed_label
                 params['sed_file_name'] = self._resolve_sed_file_name(
-                    params['sed_file_name'], params['cat_file_name'])
+                    params['sed_file_name'], reference_file_name)
                 sed_file_name_values.append(params['sed_file_name'])
             extra_props['sed_file_name'] = np.array(sed_file_name_values, dtype=object)
             extra_props['sed_wave_type'] = np.array(
@@ -1210,7 +1274,7 @@ class InputFiles(Input):
             extra_props['sed_max_samples'] = np.full(len(cat), params['sed_max_samples'], dtype=int)
         elif params['sed_file_name'] is not None:
             params['sed_file_name'] = self._resolve_sed_file_name(
-                params['sed_file_name'], params['cat_file_name'])
+                params['sed_file_name'], reference_file_name)
             extra_props['sed_file_name'] = np.array(
                 [params['sed_file_name']] * len(cat), dtype=object)
             extra_props['sed_wave_type'] = np.array(
@@ -1232,18 +1296,17 @@ class InputFiles(Input):
         if params['sky_col'] is not None:
             if params['sky_col'] not in cat.dtype.names:
                 raise ValueError("sky_col = %s is not a column in %s" %
-                                 (params['sky_col'], params['cat_file_name']))
+                                 (params['sky_col'], catalog_name))
             extra_props['sky'] = np.float32(cat[params['sky_col']])
 
         # Make the list of gain values:
         if params['gain_col'] is not None:
             if params['gain_col'] not in cat.dtype.names:
                 raise ValueError("gain_col = %s is not a column in %s" %
-                                 (params['gain_col'], params['cat_file_name']))
+                                 (params['gain_col'], catalog_name))
             extra_props['gain'] = cat[params['gain_col']]
-        elif gain is not None:
-            gain = self._handle_depr_image_value(gain, image.header, 'gain', logger)
-            extra_props['gain'] = np.array([gain]*len(cat), dtype=float)
+        elif data.gain is not None:
+            extra_props['gain'] = np.full(len(cat), data.gain, dtype=float)
 
         # Get the saturation level
         if satur is not None:
@@ -1510,6 +1573,7 @@ class InputFiles(Input):
         self.update_wcs(data, logger)
         self.load_catalog(data, logger)
         self.finalize_weight(data, logger)
+        self.detect_objects(data, logger)
         return data
 
     def load_images(self, stars, logger=None):
@@ -1559,6 +1623,8 @@ class InputFiles(Input):
         replacing the default if the paramter is given in the config dict.
         """
         types = self._req_params | self._opt_params
+        for options in self._single_params:
+            types.update(options)
         return {
             key: galsim.config.ParseValue(data.config, key, data.base, types[key])[0]
             if key in data.config else default
