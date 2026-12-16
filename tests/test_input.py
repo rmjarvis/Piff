@@ -3231,6 +3231,8 @@ def test_sep_detection():
         "flag_col = missing is not a column in the detection catalog")
 
     # Detection happens too late to supply sky or gain columns for calibration.
+    del config['sky']
+    del config['gain']
     np.testing.assert_raises(ValueError, piff.InputFiles, dict(config, sky_col='sky'))
     np.testing.assert_raises(ValueError, piff.InputFiles, dict(config, gain_col='gain'))
 
