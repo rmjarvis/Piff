@@ -632,10 +632,11 @@ class InputFiles(Input):
             dir = galsim.config.ParseValue(config, 'dir', base, str)[0]
             del config['dir']
 
+        file_keys = ('image_file_name', 'cat_file_name', 'sky_file_name',
+                     'weight_file_name', 'badpix_file_name', 'gain_file_name')
         # Preserve @/$ expressions as config dictionaries so they are evaluated per image,
         # rather than treated as literal filename patterns by glob.glob later.
-        for key in ['image_file_name', 'cat_file_name', 'sky_file_name',
-                    'weight_file_name', 'badpix_file_name', 'gain_file_name']:
+        for key in file_keys:
             value = config.get(key)
             if isinstance(value, str) and value.startswith('@'):
                 config[key] = {'type': 'Current', 'key': value[1:]}
@@ -736,6 +737,13 @@ class InputFiles(Input):
             config['cat_file_name'] = cat_list
 
         self.nimages = nimages
+
+        # Save the dir and filenames that might need it applied so we can add the dir
+        # after doing config parsing of dict entris (include @ and $ shorthands).
+        self._file_dir = dir
+        self._dir_file_keys = {
+            key for key in file_keys if dir is not None and isinstance(config.get(key), dict)
+        }
 
         # Just check that optional parameters are valid without parsing them.
         # Most of the opt params will be parsed in later stages.
@@ -1559,11 +1567,14 @@ class InputFiles(Input):
         replacing the default if the paramter is given in the config dict.
         """
         types = self._req_params | self._opt_params
-        return {
+        values = {
             key: galsim.config.ParseValue(data.config, key, data.base, types[key])[0]
             if key in data.config else default
             for key, default in params.items()
         }
+        for key in self._dir_file_keys & values.keys():
+            values[key] = os.path.join(self._file_dir, values[key])
+        return values
 
     def _makeStarsFromImage(self, image_num, logger):
         """Make "stars" from a single input image

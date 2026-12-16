@@ -258,19 +258,19 @@ def test_basic():
         image_pos = input.getRawImageData(i).image_pos
         assert len(image_pos) == 100
 
-    # Filename shorthand must follow the same per-image parsing as explicit dicts.
+    # Filename shorthand uses the same per-image parsing and dir resolution.
     file_keys = ['image_file_name', 'cat_file_name', 'weight_file_name',
                  'badpix_file_name', 'sky_file_name']
     base = {
-        'image': {'type': 'List_str', 'items': ['input/test_input_image_%02d.fits' % i
+        'image': {'type': 'List_str', 'items': ['test_input_image_%02d.fits' % i
                                           for i in range(2)]},
-        'cat': {'type': 'List_str', 'items': ['input/test_input_cat_%02d.fits' % i
+        'cat': {'type': 'List_str', 'items': ['test_input_cat_%02d.fits' % i
                                         for i in range(2)]},
-        'sky': 'input/test_input_sky_00.fits.fz',
+        'sky': 'test_input_sky_00.fits.fz',
         'pixel_scale': {'type': 'List_float', 'items': [0.2, 0.3]},
     }
     targets = ['image', 'cat', 'image', 'image', 'sky']
-    reference_config = {'nimages': 2, 'weight_ext': 1, 'badpix_ext': 2}
+    reference_config = {'dir': 'input', 'nimages': 2, 'weight_ext': 1, 'badpix_ext': 2}
     reference_config['wcs'] = {'type': 'PixelScale', 'scale': '$@pixel_scale'}
     for key, target in zip(file_keys, targets):
         reference_config[key] = {'type': 'Current', 'key': target}
@@ -1871,9 +1871,9 @@ def test_weight():
     assert len(image_pos) == 100
     np.testing.assert_allclose(weight.array, expected_weight1)
 
-    # Both weight_file_name and badpix_file_name can be a dict using the GalSim parser
-    config['weight_file_name'] = { 'type': 'List', 'items': ['input/test_input_weight_00.fits'], }
-    config['badpix_file_name'] = { 'type': 'List', 'items': ['input/test_input_badpix_00.fits'], }
+    # Both weight_file_name and badpix_file_name can be a dict using the GalSim parser.
+    config['weight_file_name'] = {'type': 'List', 'items': ['test_input_weight_00.fits']}
+    config['badpix_file_name'] = {'type': 'List', 'items': ['test_input_badpix_00.fits']}
     input = piff.InputFiles(config, logger=logger)
     assert input.nimages == 2
     raw_data = input.getRawImageData(0)
@@ -2138,8 +2138,13 @@ def test_gain_image():
     filename_config['dir'] = 'output'
     filename_config['image_file_name'] = 'gain_science.fits'
     filename_config['cat_file_name'] = 'gain_cat.fits'
-    base = {'input': filename_config, 'gain_path': gain_name}
-    for filename in ['gain_ma*.fits', {'type': 'List', 'items': [gain_name]}, '@gain_path']:
+    # If only a relative file path, the input.dir is automatically added as usual.
+    # The absolute path is also allowed in conjunction with input.dir.
+    base = {'input': filename_config,
+            'gain_path': os.path.abspath(gain_name),
+            'gain_basename': os.path.basename(gain_name),
+            }
+    for filename in ['gain_ma*.fits', {'type': 'List', 'items': ['@gain_basename']}, '@gain_path']:
         filename_config['gain_file_name'] = filename
         loaded_stars = piff.InputFiles(filename_config, base=base).makeStars()
         assert len(loaded_stars) == len(stars)
