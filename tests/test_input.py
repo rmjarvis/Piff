@@ -15,6 +15,7 @@
 from __future__ import print_function
 import os
 import shutil
+from unittest import mock
 import galsim
 import galsim.roman
 import numpy as np
@@ -554,11 +555,19 @@ def test_invalid():
     image_file = 'test_input_image_00.fits'
     cat_file = 'test_input_cat_00.fits'
 
-    # Leaving off either image_file_name or cat_file_name is an error
-    config = { 'image_file_name' : os.path.join('input',image_file) }
-    np.testing.assert_raises(TypeError, piff.InputFiles, config)
+    # The science image is required.
     config = { 'cat_file_name': os.path.join('input',cat_file) }
-    np.testing.assert_raises(TypeError, piff.InputFiles, config)
+    np.testing.assert_raises(galsim.GalSimConfigError, piff.InputFiles, config)
+
+    # Exactly one catalog source is required.
+    config = {'image_file_name': os.path.join('input', image_file)}
+    np.testing.assert_raises(galsim.GalSimConfigError, piff.InputFiles, config)
+    config = {
+        'image_file_name': os.path.join('input', image_file),
+        'cat_file_name': os.path.join('input', cat_file),
+        'detect': { 'type': 'sep' },
+    }
+    np.testing.assert_raises(galsim.GalSimConfigError, piff.InputFiles, config)
 
     # Invalid values for image or cat name
     config = { 'image_file_name' : os.path.join('input',image_file), 'cat_file_name' : 17 }
@@ -3042,6 +3051,183 @@ def test_sep_sky():
         np.testing.assert_array_equal(restored.weight.array, star.weight.array)
 
 @timer
+def test_sep_detection():
+    """Test using sep for detection.
+    """
+    sep = pytest.importorskip('sep')
+
+    # Make a small image with ten sources.
+    sky = 100.0
+    gain = 4.0
+    read_variance = 9.0
+    fwhm = 0.9
+    image = galsim.ImageD(256, 256, xmin=101, ymin=201, scale=0.2, init_value=sky)
+    # Note: the test is moderately dependent on the rng seed. A bad seed can put sources
+    # on top of each other. This one is confirmed to have 10 isolated objects.
+    rng = np.random.default_rng(123)
+    ftrue = np.linspace(700, 2500, 10)
+    xtrue = rng.uniform(30.,226.,10) + image.xmin
+    ytrue = rng.uniform(30.,226.,10) + image.ymin
+    print('xtrue = ',xtrue)
+    print('ytrue = ',ytrue)
+    for flux, x, y in zip(ftrue, xtrue, ytrue):
+        profile = galsim.Gaussian(fwhm=fwhm, flux=flux)
+        profile.drawImage(image=image, center=galsim.PositionD(x, y), add_to_image=True)
+    noise = galsim.CCDNoise(galsim.BaseDeviate(5678), gain=gain,
+                            read_noise=gain * np.sqrt(read_variance))
+    image.addNoise(noise)
+    weight = galsim.Image(1/(read_variance + image.array / gain),
+                          bounds=image.bounds, scale=0.3)
+
+    # A badpix mask fully masks one of the sources.
+    badpix = galsim.ImageS(image.bounds, wcs=image.wcs)
+    badpix[galsim.BoundsI(int(xtrue[3])-10, int(xtrue[3])+11,
+                          int(ytrue[3])-10, int(ytrue[3])+11)].fill(1)
+
+    # Write all the images to a fits file.
+    source_file = os.path.join('output', 'sep_sources.fits')
+    galsim.fits.writeMulti([image, weight, badpix], source_file, clobber=True)
+
+    # Let sep detect the objects, rather than use an input catalog.
+    config = {
+        'image_file_name': source_file,
+        'weight_ext': 1,
+        'sky': 'sep',
+        'gain': gain,
+        'remove_signal_from_weight': True,
+        'property_cols': ['flux', 'npix'],
+        'properties': {
+            'mean_signal': '$flux / npix',
+        },
+        'detect': {
+            'type': 'sep',
+        },
+    }
+    stars, _, _, _ = piff.Input.process(config)
+    assert len(stars) == 10
+    xdet = [star.x for star in stars]
+    ydet = [star.y for star in stars]
+    fdet = [star['flux'] for star in stars]
+    print('x = ',sorted(xdet))
+    print('y = ',sorted(ydet))
+    print('f = ',sorted(fdet))
+    print('xtrue = ',sorted(xtrue))
+    print('ytrue = ',sorted(ytrue))
+    print('ftrue = ',sorted(ftrue))
+    # Some of these are too faint for a good centroid, but all within 1 pixel.
+    np.testing.assert_allclose(sorted(xdet), sorted(xtrue), atol=1.0)
+    np.testing.assert_allclose(sorted(ydet), sorted(ytrue), atol=1.0)
+
+    # Detection runs after sky subtraction and remove_signal_from_weight.
+    # It includes setting gain and mean_signal properties on each star.
+    expected_weight = 1 / (read_variance + sky / gain)
+    for star in stars:
+        assert star['gain'] == gain
+        assert np.isclose(star['mean_signal'], star['flux'] / star['npix'])
+        np.testing.assert_allclose(star.weight.array, expected_weight, rtol=0.01)
+
+    # If SEP runs out of space in its pixel buffer, Piff gives it more space.
+    # We test this by lowering the DEFAULT_PIXSTACK to a value that will definitely fail
+    # and need to be increased a few times.
+    original_stack = sep.get_extract_pixstack()
+    with mock.patch.object(piff.detect, 'DEFAULT_PIXSTACK', 8):
+        starsx, _, _, _ = piff.Input.process(config)
+    assert len(starsx) == 10
+    assert sep.get_extract_pixstack() == original_stack
+
+    # A higher threshold will only find some of the sources.
+    few_stars, _, _, _ = piff.Input.process(dict(config, detect={
+        'type': 'sep',
+        'threshold': 20,
+    }))
+    assert len(few_stars) == 6
+
+    # A perfectly matched kernel detects more marginal objects
+    matched, _, _, _ = piff.Input.process(dict(config, detect={
+        'type': 'sep',
+        'threshold': 20,
+        'fwhm_pixels': 4.5,  # = fwhm / image.scale,
+    }))
+    assert len(matched) == 8
+
+    # If the kernel is too large, it will miss some of the fainter stars.
+    broad, _, _, _ = piff.Input.process(dict(config, detect={
+        'type': 'sep',
+        'threshold': 20,
+        'fwhm_pixels': 15,
+    }))
+    assert len(broad) == 6
+
+    # A kernel that is much too small has even more trouble than the default.
+    narrow, _, _, _ = piff.Input.process(dict(config, detect={
+        'type': 'sep',
+        'threshold': 20,
+        'fwhm_pixels': 1.2,
+    }))
+    assert len(narrow) == 3
+
+    # A threshold above all sources' peak matched-filter S/N yields no detections.
+    no_stars = piff.InputFiles(dict(config, detect={
+        'type': 'sep',
+        'threshold': 200,
+    })).makeStars()
+    assert len(no_stars) == 0
+
+    # Similarly, min_area can be too large to find anything.
+    no_stars_area = piff.InputFiles(dict(config, detect={
+        'type': 'sep',
+        'min_area': 70
+    })).makeStars()
+    assert len(no_stars_area) == 0
+
+    # The derived property can be used downstream for selection.
+    select_config = {
+        'type': 'Properties',
+        'where': 'mean_signal > 30',
+        'max_snr_weight': 0,
+    }
+    selected = piff.Select.process(select_config, stars)
+    assert len(selected) == 4
+    for star in selected:
+        assert star['mean_signal'] > 30
+
+    # A bad-pixel mask excludes one of the sources.
+    masked, _, _, _ = piff.Input.process(dict(config, badpix_ext=2))
+    assert len(masked) == 9
+
+    # With no configured gain, Piff will calculate it automatically and attach it to each star.
+    inferred, _, _, _ = piff.Input.process(dict(config, sky=100, gain=None))
+    assert len(inferred) == 10
+    for star in inferred:
+        np.testing.assert_allclose(star['gain'], gain)
+        np.testing.assert_allclose(star.weight.array, expected_weight)
+
+    # For uniform noise, the default kernel reduces the noise by a factor of 3/8.
+    # Thus a conv threshold of 1.5 is equivalent to a matched threshold of 4.
+    conv, _, _, _ = piff.Input.process(dict(config, sky=100, gain=None, detect={
+        'type': 'sep',
+        'filter_type': 'conv',
+        'threshold': 1.5,
+    }))
+    np.testing.assert_allclose([s.x for s in conv], [s.x for s in inferred])
+    np.testing.assert_allclose([s.y for s in conv], [s.y for s in inferred])
+
+    # Check invalid inputs.
+    np.testing.assert_raises(ValueError, piff.SEPDetect, threshold=0)
+    np.testing.assert_raises(ValueError, piff.SEPDetect, threshold=-1)
+    np.testing.assert_raises(ValueError, piff.SEPDetect, min_area=0)
+    np.testing.assert_raises(ValueError, piff.SEPDetect, min_area=-1)
+    np.testing.assert_raises(ValueError, piff.SEPDetect, fwhm_pixels=0)
+    np.testing.assert_raises(ValueError, piff.SEPDetect, fwhm_pixels=-1)
+
+    # Trying to use a column that SEP doesn't return gives an error.
+    with np.testing.assert_raises(ValueError) as e:
+        piff.Input.process(dict(config, flag_col='missing'))
+    assert str(e.exception) == (
+        "flag_col = missing is not a column in the detection catalog")
+
+
+@timer
 def test_sed_col():
     """Test per-star SED loading from a catalog filename column (input.sed_col).
     """
@@ -3767,6 +3953,7 @@ if __name__ == '__main__':
     test_pointing()
     test_sky()
     test_sep_sky()
+    test_sep_detection()
     test_sed_col()
     test_single_sed()
     test_sed_star_io()

@@ -11,3 +11,9 @@ that (which is typical), you can omit the :type: specification.
 .. autoclass:: piff.InputFiles
    :members:
 
+.. autoclass:: piff.Detect
+   :members:
+
+.. autoclass:: piff.SEPDetect
+   :members:
+
