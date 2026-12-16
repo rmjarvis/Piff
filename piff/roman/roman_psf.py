@@ -159,6 +159,15 @@ class RomanOpticalModel(Model):
     Roman filter's effective wavelength, following GalSim's ``extra_aberrations`` convention.
     The nominal aberrations retain GalSim's wavelength dependence in chromatic models.
 
+    When drawing the the Roman optical model, we need to know the attitude of the telescope,
+    which is specified by two parameters, ``boresight``, a `galsim.CelestialCoord`
+    representing to pointing direction of telescope, and ``telescope_PA``, a `galsim.Angle`
+    giving the V3 position angle east of norm. This information is normally available in
+    the ASDF metadata. The boresight RA and Dec are called ``pointing.ra_v1`` and
+    ``pointing.dec_v1``. The telescope_PA is called ``pointing.pa_v3``. All three numbers
+    are given in degrees in the Roman L2 image files. If these are not available, GalSim
+    can do a reasonable job inferring them from the WCS.
+
     The expensive GalSim Roman PSF construction is approximated across each SCA by evaluating
     PSFs at a small set of fixed sample points and interpolating between them at each star
     position. The details of this interpolation is controlled by ``nominal_interp``.
@@ -201,6 +210,8 @@ class RomanOpticalModel(Model):
         aberration_prior_sigma=0.05,
         nproc=1,
         logger=None,
+        boresight=None,
+        telescope_PA=None,
     ):
         self.chromatic = chromatic
         self.max_zernike = int(max_zernike)
@@ -218,6 +229,10 @@ class RomanOpticalModel(Model):
         self.bandpass = None
         self.flat_bandpass = None
         self.filter_name = _filter_aliases.get(filter_name, filter_name)
+        if (boresight is None) != (telescope_PA is None):
+            raise ValueError('boresight and telescope_PA must be supplied together')
+        self.boresight = boresight
+        self.telescope_PA = telescope_PA
         self.set_num(None)
 
         if self.max_zernike < 4 or self.max_zernike > 22:
@@ -242,9 +257,20 @@ class RomanOpticalModel(Model):
             'aberration_prior_sigma': self.orig_prior_sigma,
             'nproc': self.nproc,
         }
+        if boresight is not None:
+            # FITS stores angular values as numeric radians.
+            self.kwargs['boresight'] = (boresight.ra.rad, boresight.dec.rad)
+            self.kwargs['telescope_PA'] = telescope_PA.rad
         self.sca_size = float(galsim.roman.n_pix)
         self._setup_spatial_interp()
         self.clear_cache()
+
+    @classmethod
+    def _fix_kwargs(cls, kwargs):
+        if 'boresight' in kwargs:
+            ra, dec = kwargs['boresight']
+            kwargs['boresight'] = galsim.CelestialCoord(ra*galsim.radians, dec*galsim.radians)
+            kwargs['telescope_PA'] = kwargs['telescope_PA']*galsim.radians
 
     @property
     def param_len(self):
@@ -604,6 +630,7 @@ class RomanOpticalModel(Model):
             sca, self.filter_name, SCA_pos=position, pupil_bin=pupil_bin, wcs=wcs,
             extra_aberrations=self._make_extra_aberrations(params),
             wavelength=None if self.chromatic else bandpass.effective_wavelength,
+            boresight=self.boresight, telescope_PA=self.telescope_PA,
         )
 
     def _interpolate_samples(self, star, sample_profiles):
@@ -715,6 +742,8 @@ class RomanOpticsPSF(PSF):
             'nominal_interp': str,
             'aberration_prior_sigma': None,
             'nproc': int,
+            'boresight': galsim.CelestialCoord,
+            'telescope_PA': galsim.Angle,
         }
         ignore = ['outliers']
         kwargs = galsim.config.GetAllParams(config, base, opt=opt, ignore=ignore)[0]
@@ -736,6 +765,8 @@ class RomanOpticsPSF(PSF):
                 'nominal_interp',
                 'aberration_prior_sigma',
                 'nproc',
+                'boresight',
+                'telescope_PA',
             )
             if key in kwargs
         }

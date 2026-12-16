@@ -344,6 +344,74 @@ def test_roman_optics():
         RomanOpticalModel(chromatic=False, max_zernike=6, nominal_interp='bad')
     assert "must be one of" in str(err.value)
 
+
+@timer
+def test_roman_attitude():
+    """Use explicit boresight and roll angle (aka the telescope "attitude") rather than
+    infer an approximate value from the WCS.
+    """
+    # Simulate a star with known aberrations and an attitude
+    # We'll couple this with a WCS that does not correspond to this PA, so the pathway
+    # that infers the rotation from the WCS would get the wrong answer.
+    boresight = galsim.CelestialCoord(123*galsim.degrees, -35*galsim.degrees)
+    telescope_pa = 42*galsim.degrees
+    bandpass = galsim.roman.getBandpass('H158')
+    affine = galsim.AffineTransform(0.11, 0.0, 0.0, 0.11, origin=galsim.PositionD(2048, 2048))
+    wcs = galsim.TanWCS(affine, boresight)
+    truth_params = [0.004, -0.003, 0.005]
+    flux = 1000.0
+    stamp_size = 25
+    with fast_pupil_bin():
+        star = piff.Star.makeTarget(x=64.2, y=64.1, wcs=wcs, pointing=boresight,
+                                    stamp_size=stamp_size, sca=12, trust_pos=True)
+        aberrations = [0.0]*4 + truth_params
+        profile = galsim.roman.getPSF(
+            12, 'H158', SCA_pos=star.image_pos, wcs=wcs,
+            pupil_bin=piff.roman.roman_psf.pupil_bin,
+            wavelength=bandpass.effective_wavelength, extra_aberrations=aberrations,
+            boresight=boresight, telescope_PA=telescope_pa,
+        )
+        profile.withFlux(flux).drawImage(image=star.image, center=star.image_pos)
+
+        # Use the correct boresight and PA in RomanOptics.
+        # In real applications, we get them from the asdf file's metadata.
+        config = {
+            'type': 'RomanOptics',
+            'chromatic': False,
+            'nominal_interp': 'direct',
+            'max_zernike': 6,
+            'min_iter': 5,
+            'aberration_prior_sigma': None,
+            'boresight': {
+                'type': 'RADec',
+                'ra': '123 degrees',
+                'dec': '-35 degrees',
+            },
+            'telescope_PA': '42 degrees',
+        }
+        psf = piff.PSF.process(config)
+        psf.set_context({12: wcs}, boresight, bandpass)
+        psf.fit([star])
+        assert psf.nremoved == 0
+        np.testing.assert_allclose(psf.stars[0].fit.params, truth_params, atol=2.e-4)
+
+        # Check that the attitude info roundtrips through a file.
+        path = os.path.join('output', 'roman_attitude.piff')
+        psf.write(path)
+        restored = piff.read(path)
+        assert restored.model.boresight == boresight
+        assert restored.model.telescope_PA == telescope_pa
+        image = restored.draw(star.x, star.y, sca=12, flux=flux, stamp_size=stamp_size)
+        residual = np.linalg.norm(image.array - star.image.array)
+        assert residual < 1.e-4 * np.linalg.norm(star.image.array)
+
+    # Must have both boresight and telescope_PA, or neither.
+    for kwargs in [dict(boresight=boresight), dict(telescope_PA=telescope_pa)]:
+        with np.testing.assert_raises(ValueError) as err:
+            RomanOpticalModel(**kwargs)
+        assert 'boresight and telescope_PA must be supplied together' in str(err.exception)
+
+
 @timer
 def test_corner_cache():
     """Verify corner-profile caching reuses one 4-corner set for same SCA and params.
@@ -1454,6 +1522,7 @@ def test_pixelgrid_sum_io():
 
 if __name__ == '__main__':
     test_roman_optics()
+    test_roman_attitude()
     test_corner_cache()
     test_fit()
     test_aberration_prior()
