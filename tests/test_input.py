@@ -3220,11 +3220,28 @@ def test_sep_detection():
     np.testing.assert_raises(ValueError, piff.SEPDetect, fwhm_pixels=0)
     np.testing.assert_raises(ValueError, piff.SEPDetect, fwhm_pixels=-1)
 
+    # SEP checks the filter_type.
+    with np.testing.assert_raises(ValueError):
+        piff.SEPDetect(filter_type='invalid').detect(image, weight)
+
     # Trying to use a column that SEP doesn't return gives an error.
     with np.testing.assert_raises(ValueError) as e:
         piff.Input.process(dict(config, flag_col='missing'))
     assert str(e.exception) == (
         "flag_col = missing is not a column in the detection catalog")
+
+    # Detection happens too late to supply sky or gain columns for calibration.
+    np.testing.assert_raises(ValueError, piff.InputFiles, dict(config, sky_col='sky'))
+    np.testing.assert_raises(ValueError, piff.InputFiles, dict(config, gain_col='gain'))
+
+    # Detection types must be registered and have unique names.
+    with np.testing.assert_raises(ValueError):
+        class DuplicateDetect(piff.Detect):
+            _type_name = 'sep'
+    np.testing.assert_raises(ValueError, piff.Detect.process, {'type': 'invalid'}, image, weight)
+
+    # The base class doesn't implement detection.
+    np.testing.assert_raises(NotImplementedError, piff.Detect().detect, image, weight)
 
 
 @timer
