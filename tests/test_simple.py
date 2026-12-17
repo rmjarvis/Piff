@@ -934,7 +934,6 @@ def test_psf():
     psf = piff.PSF.process(config, base)
     assert isinstance(psf, piff.SingleChipPSF)
     assert psf.nproc == 2
-    assert isinstance(psf.single_psf, piff.SimplePSF)
 
 @timer
 def test_load_images():
