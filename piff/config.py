@@ -192,6 +192,9 @@ def piffify(config, logger=None):
     This includes writing the model to disk according to the output field.
     If you would rather get the psf object in return, see the process function.
 
+    If ``log_file`` exists at the top level of the config dict, then add a
+    handler to the logger to send logging information to that file.
+
     :param config:      The configuration file that defines how to build the model
     :param logger:      A logger object for logging progress. [default: None]
     """
@@ -205,11 +208,25 @@ def piffify(config, logger=None):
         verbose = config.get('verbose', 1)
         logger = setup_logger(verbose=verbose)
 
-    psf = process(config, logger)
+    handler = None
+    if 'log_file' in config:
+        from .util import ensure_dir
+        log_file = galsim.config.ParseValue(config, 'log_file', config, str)[0]
+        ensure_dir(log_file)
+        handler = logging.FileHandler(log_file)
+        handler.setFormatter(logging.Formatter('%(message)s'))
+        logger.addHandler(handler)
 
-    # write it out to a file
-    output = Output.process(config['output'], config, logger=logger)
-    output.write(psf, logger=logger)
+    try:
+        psf = process(config, logger)
+
+        # write it out to a file
+        output = Output.process(config['output'], config, logger=logger)
+        output.write(psf, logger=logger)
+    finally:
+        if handler is not None:
+            logger.removeHandler(handler)
+            handler.close()
 
 def plotify(config, logger=None):
     """Take a Piff model, load in images, and execute output.

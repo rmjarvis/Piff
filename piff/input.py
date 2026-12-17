@@ -564,9 +564,9 @@ class InputFiles(Input):
         ignore = [ 'nproc', 'nimages', 'ra', 'dec', 'wcs', 'bandpass',
                    'sky', 'gain', 'satur', 'noise', 'trust_pos' ]
 
-        # Normalize filenames and deprecated keys on copies of the caller's configuration.
-        config = copy.deepcopy(config)
-        base = copy.deepcopy(base) if base is not None else {'input': config}
+        # Normalize filenames and deprecated keys on clean copies of the caller's configuration.
+        config = galsim.config.CleanConfig(config)
+        base = {'input': config} if base is None else galsim.config.CleanConfig(base)
 
         # Copy deprecated extension selectors to their canonical names before validation.
         for prefix in ['image', 'weight', 'badpix', 'sky', 'cat']:
