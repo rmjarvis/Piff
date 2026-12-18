@@ -15,12 +15,15 @@
 from __future__ import print_function
 import os
 import shutil
+import subprocess
+import sys
 import numpy as np
 import galsim
 import fitsio
+import yaml
 import piff
 
-from piff_test_helper import timer, CaptureLog
+from piff_test_helper import get_script_name, timer, CaptureLog
 
 @timer
 def test_ensure_dir():
@@ -146,6 +149,63 @@ def test_log_file():
 
 
 @timer
+def test_copy_config():
+    """Test writing the config dict to an output file.
+    """
+    # The input yaml is the file copy_config.yaml in the tests directory,
+    # which includes a bunch of annotations to check that they output correctly.
+
+    # Make the necessary input files. Just a single Gaussian star, which should be quick to fit.
+    directory = os.path.join('output', 'copy_config')
+    os.makedirs(directory, exist_ok=True)
+    image_file = os.path.join(directory, 'image.fits')
+    catalog_file = os.path.join(directory, 'catalog.fits')
+    image = galsim.Gaussian(sigma=1.3, flux=1000).drawImage(nx=25, ny=25, scale=1.0)
+    image.write(image_file)
+    catalog = np.array([(13.0, 13.0)], dtype=[('x', float), ('y', float)])
+    fitsio.write(catalog_file, catalog, clobber=True)
+    source_file = 'copy_config.yaml'
+    copy_file = os.path.join(directory, 'piff_config_v32.yaml')
+    if os.path.exists(copy_file):
+        os.remove(copy_file)
+
+    # When run from Python, it writes the dict as readable YAML in the specified file.
+    config = piff.read_config(source_file)
+    piff.piffify(config)
+    assert config == piff.read_config(copy_file)
+    with open(copy_file) as fin:
+        config_text = fin.read()
+        assert "# The input file includes a single Gaussian star." not in config_text
+
+    # You can get it to keep the comments in the input file by loading it with
+    # preserve_comments=True.
+    annotated_config = piff.read_config(source_file, preserve_comments=True)
+    piff.piffify(annotated_config)
+    assert config == piff.read_config(copy_file)
+    with open(copy_file) as fin:
+        config_text = fin.read()
+        assert "# The input file includes a single Gaussian star." in config_text
+    with open(source_file) as fin:
+        assert config_text == fin.read()
+
+    # Using the piffify executable will automatically save comments, even when the
+    # related parameter is changed on the command line.
+    piffify_exe = get_script_name('piffify')
+    alt_copy_file = copy_file.replace('32','33')
+    if os.path.exists(alt_copy_file):
+        os.remove(alt_copy_file)
+    subprocess.run([piffify_exe, source_file, 'version=33', 'input.stamp_size=23'],
+                   check=True, capture_output=True, text=True)
+    with open(alt_copy_file) as fin:
+        config_text = fin.read()
+        assert "# Run version; command-line overrides must retain this comment." in config_text
+    alt_config = piff.read_config(alt_copy_file)
+    assert config != alt_config
+    assert alt_config['version'] == 33
+    assert alt_config['input']['stamp_size'] == 23
+
+
+@timer
 def test_invalid():
     # Invalid output type
     config = { 'type': 'invalid' }
@@ -175,4 +235,5 @@ if __name__ == '__main__':
     test_base_output()
     test_parsekwargs()
     test_log_file()
+    test_copy_config()
     test_invalid()
