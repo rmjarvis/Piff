@@ -29,6 +29,10 @@ def single_chip_run(chipnum, psf_chip, stars_chip, convert_funcs, draw_method, l
     logger.info("Building solution for chip %s with %d stars", chipnum, len(stars_chip))
     psf_chip.fit(stars_chip, logger=logger, convert_funcs=convert_funcs, draw_method=draw_method)
 
+    # Roman optical grids can retain gigabytes of FFT intermediates per chip.
+    # Keep the fitted solution, but release these grids before fitting another chip
+    # or returning the result through a multiprocessing pipe.
+    psf_chip.clear_cache()
     return psf_chip
 
 class SingleChipPSF(PSF):
@@ -192,6 +196,31 @@ class SingleChipPSF(PSF):
             raise ValueError("SingleChip requires the star to have a chipnum property")
         chipnum = star['chipnum']
         return self.psf_by_chip[chipnum].interpolateStar(star, inplace=inplace)
+
+    def clear_cache(self):
+        for psf in self.psf_by_chip.values():
+            if psf is not None:
+                psf.clear_cache()
+
+    def drawStarList(self, stars, copy_image=True):
+        """Draw stars one chip at a time and release rendering caches after each chip.
+
+        Returns model stars in the input order, including when chip IDs are interleaved.
+        """
+        if copy_image is False:
+            warnings.warn('The copy_image=False option has been removed from drawStarList',
+                          DeprecationWarning)
+        groups = {}
+        for i, star in enumerate(stars):
+            groups.setdefault(star['chipnum'], []).append((i, star))
+        result = [None] * len(stars)
+        for chipnum, group in groups.items():
+            psf = self.psf_by_chip[chipnum]
+            models = psf.drawStarList([star for _, star in group])
+            for (i, _), model in zip(group, models):
+                result[i] = model
+            psf.clear_cache()
+        return result
 
     def _drawStar(self, star):
         if 'chipnum' not in star.data.properties:

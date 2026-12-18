@@ -475,6 +475,95 @@ def test_corner_cache():
 
 
 @timer
+def test_singlechip_cache():
+    """Test that RomanOptics caches are released after working on each SCA.
+
+    The Roman PSF modeling uses a number of caches, which help speed things up during
+    the fitting. But they are quite large and different for each SCA. If we don't
+    clear them after working on an SCA, the memory demands for fitting a full focal
+    plane become fairly extreme. (Caused a seg fault on my laptop.)
+    """
+    # Use the commissioning hierarchy on two SCAs, with small pupils and grids for speed.
+    # The diffusion itself isn't important, but this checks that caches are properly
+    # cleared when part of a ConvolvePSF. Likewise the PixelGrid component is testing
+    # the SumPSF's cache clearing.
+    config = {
+        'type': 'SingleChip',
+        'single_type': 'Sum',
+        'max_iter': 1,
+        'min_iter': 1,
+        'components': [
+            {
+                'type': 'Convolve',
+                'components': [
+                    {
+                        'type': 'RomanOptics',
+                        'filter_name': 'F158',
+                        'chromatic': False,
+                        'max_zernike': 6,
+                        'nominal_interp': 'bilinear2',
+                    },
+                    {
+                        'type': 'Simple',
+                        'model': {
+                            'type': 'GaussianMixture',
+                            'weights': [1.0],
+                            'sigmas': [0.03],
+                        },
+                        'interp': {'type': 'Fixed'},
+                    },
+                ],
+            },
+            {
+                'type': 'Simple',
+                'model': {
+                    'type': 'PixelGrid',
+                    'scale': 0.11,
+                    'size': 3,
+                },
+                'interp': {'type': 'BasisPolynomial', 'order': 0},
+            },
+        ],
+    }
+    with fast_pupil_bin():
+        bandpass = galsim.roman.getBandpass('F158')
+        wcs = {0: galsim.PixelScale(0.11), 1: galsim.PixelScale(0.11)}
+        objects = []
+        for chipnum, sca in [(0, 5), (1, 6)]:
+            truth_config = galsim.config.CleanConfig(config)
+            truth_config['type'] = truth_config.pop('single_type')
+            truth = piff.PSF.process(truth_config)
+            truth.set_context({chipnum: wcs[chipnum]}, None, bandpass)
+            targets = [piff.Star.makeTarget(x=x, y=1800, wcs=wcs[chipnum],
+                                           stamp_size=25, chipnum=chipnum, sca=sca,
+                                           trust_pos=True).withFlux(1000)
+                       for x in [1200, 2400]]
+            targets, _ = truth.initialize_params(targets, piff.config.LoggerWrapper(None))
+            objects.extend(truth.drawStarList(targets))
+
+        # Completed fits must not keep the large optical grids alive across SCAs.
+        psf = piff.PSF.process(config)
+        psf.set_context(wcs, bandpass=bandpass)
+        psf.fit(objects)
+        for chip_psf in psf.psf_by_chip.values():
+            optical = chip_psf.components[0].components[0].model
+            assert not optical._corner_cache
+
+        # Stats can call drawStarList after all the fitting is done, which could again
+        # cause the caches to blow up. Check that this pathway also cleans up the caches.
+        # Interleave the stars from SCA 5 and 6. They should get drawn together by SCA, but
+        # then return in the same order as the input list.
+        stars = psf.stars
+        interleaved = [stars[0], stars[2], stars[1], stars[3]]
+        rendered = psf.drawStarList(interleaved)
+        for star, model in zip(interleaved, rendered):
+            assert model['chipnum'] == star['chipnum']
+            np.testing.assert_allclose(model.image.array, star.image.array, atol=1.e-4)
+        for chip_psf in psf.psf_by_chip.values():
+            assert not chip_psf.components[0].components[0].model._corner_cache
+
+
+@timer
 def test_fit():
     """Check local convergence of single-star Roman fits in constant mode.
     """
@@ -1524,6 +1613,7 @@ if __name__ == '__main__':
     test_roman_optics()
     test_roman_attitude()
     test_corner_cache()
+    test_singlechip_cache()
     test_fit()
     test_aberration_prior()
     test_linear_prior_io()

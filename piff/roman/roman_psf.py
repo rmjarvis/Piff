@@ -786,6 +786,9 @@ class RomanOpticsPSF(PSF):
             parsed['outliers'] = Outliers.process(outliers, base, logger=logger)
         return parsed
 
+    def clear_cache(self):
+        self.model.clear_cache()
+
     def initialize_params(self, stars, logger=None, default_init=None):
         nremoved = 0
 
