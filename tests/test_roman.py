@@ -562,6 +562,18 @@ def test_singlechip_cache():
         for chip_psf in psf.psf_by_chip.values():
             assert not chip_psf.components[0].components[0].model._corner_cache
 
+        # StarImages releases caches with and without refitting stellar fluxes and positions,
+        # while preserving the order of interleaved chips in its individual stamps.
+        for adjust_stars in [False, True]:
+            stats = piff.StarStats(nplot=0, adjust_stars=adjust_stars)
+            stats.compute(psf, interleaved)
+            for original, star, model in zip(interleaved, stats.stars[1:], stats.models[1:]):
+                assert star['chipnum'] == original['chipnum']
+                assert star.image_pos == original.image_pos
+                np.testing.assert_allclose(model.image.array, star.image.array, atol=1.e-4)
+            for chip_psf in psf.psf_by_chip.values():
+                assert not chip_psf.components[0].components[0].model._corner_cache
+
 
 @timer
 def test_fit():
