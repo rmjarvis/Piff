@@ -191,7 +191,7 @@ class SumPSF(PSF):
 
         return stars, nremoved
 
-    def single_iteration(self, stars, logger, convert_funcs, draw_method):
+    def single_iteration(self, stars, logger, draw_funcs):
         nremoved = 0  # For this iteration
 
         # Draw the current models for each component
@@ -211,8 +211,7 @@ class SumPSF(PSF):
                 modified_stars.append(modified_star)
 
             # Fit this component
-            new_stars, nremoved1 = comp.single_iteration(modified_stars, logger, convert_funcs,
-                                                         draw_method)
+            new_stars, nremoved1 = comp.single_iteration(modified_stars, logger, draw_funcs)
 
             # new_stars now has the updated fit components, but the data parts are corrupted by
             # subtracting the other components during fitting.

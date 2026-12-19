@@ -513,7 +513,7 @@ def test_convolve_pixelgrid():
 @timer
 def test_nested_convolve():
     # Test that ConvolvePSF can be nested inside another composite PSF (in particular one that
-    # would use a convert_func).
+    # would use a drawing callback).
     # This test is essentially the same as test_convolve_optatm, but with an additional convolution
     # with a DeltaFunction.
     # It should work whether this is done the straightforward way with a 3-component Convolve
@@ -733,8 +733,87 @@ def test_nested_convolve():
 
 
 
+@timer
+def test_chromatic_draw_funcs():
+    """Fit achromatic components of a chromatic ConvolvePSF.
+    """
+    # Make a simple ChromaticObject to be convolved with the model we're trying to fit.
+    # The model is a Gaussian with a wavelength-dependent dilation.
+    bandpass = galsim.Bandpass(galsim.LookupTable([500., 600., 700.], [0., 1., 0.]), 'nm')
+    flat_bandpass = piff.util.make_flat(bandpass)
+    sed = galsim.SED('1', wave_type='nm', flux_type='fphotons')
+    effective = (sed * bandpass).withFlux(1., flat_bandpass)
+    chrom = galsim.ChromaticObject(galsim.Gaussian(sigma=0.09)).dilate(lambda w: w / 600)
+    wcs = galsim.JacobianWCS(0.055, 0.006, -0.005, 0.052)
+    flux = 1000.
+    center = (0.025, -0.018)
+
+    # A toy Model class that just returns the chromatic profile.
+    class Chrom(piff.Model):
+        chromatic = True
+        _centered = True
+        _method = 'auto'
+
+        def initialize(self, star, logger=None, default_init=None):
+            return piff.Star(star.data, star.fit.newParams([], num=self._num))
+
+        def getProfile(self, params, star=None):
+            return chrom
+
+    # Draw the truth model convolved by chrom.
+    def make_star(truth, method):
+        star = piff.Star.makeTarget(x=43.3, y=57.2, wcs=wcs, stamp_size=25).withFlux(
+            flux, center)
+        data = piff.StarData(star.image, star.image_pos,
+                             properties={'chipnum': 0, 'trust_pos': True},
+                             bandpass=bandpass, sed_eff=effective)
+        star = piff.Star(data, star.fit)
+        prof = galsim.Convolve(chrom, truth).shift(*center) * flux
+        (prof * effective).drawImage(flat_bandpass, image=star.image,
+                                     center=star.image_pos, method=method)
+        return star
+
+    # Fit an achromatic Gaussian convolved by our chromatic profile.
+    truth = galsim.Gaussian(sigma=0.1).shear(g1=0.06, g2=-0.03)
+    model = piff.Gaussian(fastfit=False)
+    psf = piff.ConvolvePSF([piff.SimplePSF(model, piff.Mean()),
+                            piff.SimplePSF(Chrom(), piff.Fixed())],
+                           chisq_thresh=1.e-8)
+    psf.set_context({0: wcs}, bandpass=bandpass)
+    star = make_star(truth, 'auto')
+    psf.fit([star])
+    fitted = psf.stars[0]
+    assert not fitted.is_flagged
+    np.testing.assert_allclose(fitted.fit.get_params(0), [0.1, 0.06, -0.03], atol=1.e-5)
+
+    # Now do the same for a PixelGrid, which uses method='no_pixel' rather than 'auto'.
+    size = 5
+    scale = 0.08
+    interp = galsim.Lanczos(3)
+    truth_image = galsim.Gaussian(sigma=0.1).drawImage(
+        nx=size, ny=size, scale=scale, method='no_pixel')
+    truth_image /= truth_image.array.sum()
+    truth = galsim.InterpolatedImage(truth_image, x_interpolant=interp, use_true_center=False)
+    model = piff.PixelGrid(scale, size, interp)
+    psf = piff.ConvolvePSF([piff.SimplePSF(model, piff.Mean()),
+                            piff.SimplePSF(Chrom(), piff.Fixed())],
+                           chisq_thresh=1.e-8)
+    psf.set_context({0: wcs}, bandpass=bandpass)
+    star = make_star(truth, 'no_pixel')
+    psf.fit([star])
+    fitted = psf.stars[0]
+    assert not fitted.is_flagged
+    np.testing.assert_allclose(fitted.fit.get_params(0), truth_image.array.ravel(), atol=5.e-4)
+
+    # Check that the rendered image matches the expected value.
+    rendered = psf.drawStar(fitted)
+    np.testing.assert_allclose(rendered.image.array, star.image.array,
+                               atol=0.001 * star.image.array.max())
+
+
 if __name__ == '__main__':
     test_trivial_convolve1()
     test_convolve_optatm()
     test_convolve_pixelgrid()
     test_nested_convolve()
+    test_chromatic_draw_funcs()

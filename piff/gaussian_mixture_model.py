@@ -78,6 +78,6 @@ class GaussianMixture(Model):
                       for w, s, _g1, _g2, _du, _dv in zip(weights, sigmas, g1, g2, du, dv)]
         return galsim.Sum(components)
 
-    def fit(self, star, logger=None, convert_func=None, draw_method=None):
+    def fit(self, star, logger=None, draw_func=None):
         """GaussianMixture currently requires a Fixed interpolator."""
         raise NotImplementedError('GaussianMixture currently requires interp: Fixed')

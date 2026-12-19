@@ -15,6 +15,7 @@
 from __future__ import print_function
 
 from contextlib import contextmanager
+from functools import partial
 import os
 import shutil
 import tempfile
@@ -237,7 +238,7 @@ def test_roman_optics():
         # Check that it fails gracefully when no stars are left unflagged.
         flagged = stars[0].flag_if(True)
         with pytest.raises(RuntimeError) as err:
-            psf.single_iteration([flagged], logger=logger, convert_funcs=None, draw_method=None)
+            psf.single_iteration([flagged], logger=logger, draw_funcs=None)
         assert "No stars left to fit" in str(err.value)
 
         # Check outliers round trip through file
@@ -498,10 +499,10 @@ def test_fit():
             model.getProfile(star=star, params=np.zeros(model.param_len+2))
         assert "params must have length 3" in str(err.value)
 
-        # Error if convert_funcs is given but has different length than stars.
+        # Error if draw_funcs is given but has different length than stars.
         with pytest.raises(ValueError) as err:
-            model.fit_many([star], convert_funcs=[])
-        assert "len(convert_funcs) must match len(stars)" in str(err.value)
+            model.fit_many([star], draw_funcs=[])
+        assert "len(draw_funcs) must match len(stars)" in str(err.value)
 
 
 @timer
@@ -846,8 +847,7 @@ def test_chromatic():
             stars, nremoved = psf.single_iteration(
                 stars,
                 logger=logger,
-                convert_funcs=None,
-                draw_method=None,
+                draw_funcs=None,
             )
             assert nremoved == 0
 
@@ -1251,8 +1251,8 @@ def test_fit_linear_nproc():
 
 
 @timer
-def test_optics_convert_funcs():
-    """Check aberration recovery when fitting with a nontrivial convert_func (profile shear).
+def test_optics_draw_funcs():
+    """Check aberration recovery when fitting with a nontrivial drawing callback (profile shear).
     """
     with fast_pupil_bin():
         bandpass = galsim.roman.getBandpasses()['H158']
@@ -1286,10 +1286,11 @@ def test_optics_convert_funcs():
 
         truth_params = np.array([0.004, -0.003, 0.005])
 
-        def apply_shear(prof):
-            return prof.shear(g1=0.01, g2=-0.005)
+        def draw_func(prof, image, center):
+            return prof.shear(g1=0.01, g2=-0.005).drawImage(
+                image=image, center=center, method='auto')
 
-        convert_funcs = [apply_shear] * len(stars)
+        draw_funcs = [partial(draw_func, center=star.image_pos) for star in stars]
         for star in stars:
             # True profile is sheared version of optical PSF.
             prof = psf.model.getProfile(truth_params, star=star).shear(g1=0.01, g2=-0.005)
@@ -1299,13 +1300,12 @@ def test_optics_convert_funcs():
             stars, nremoved = psf.single_iteration(
                 stars,
                 logger=logger,
-                convert_funcs=convert_funcs,
-                draw_method=None,
+                draw_funcs=draw_funcs,
             )
             assert nremoved == 0
             print('params[0] => ',stars[0].fit.params)
 
-        assert len(stars) == len(convert_funcs)
+        assert len(stars) == len(draw_funcs)
         print('truth = ',truth_params)
         for i, star in enumerate(stars):
             print(f'star {i} params = ',star.fit.params)
@@ -1574,7 +1574,7 @@ if __name__ == '__main__':
     test_fit_linear()
     test_fit_linear_gradient()
     test_fit_linear_nproc()
-    test_optics_convert_funcs()
+    test_optics_draw_funcs()
     test_sca_interp()
     test_roman_diffusion()
     test_pixelgrid_sum_io()

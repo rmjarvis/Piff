@@ -68,9 +68,10 @@ def test_simplest():
     flux1 = star.fit.flux
 
     # It doesn't get any better after another iteration.
-    # Also check a trivial convert_func that it does the same thing.
-    convert_func = lambda prof: prof
-    star = mod.fit(star, convert_func=convert_func)
+    # Also check that a drawing callback does the same thing.
+    def draw_func(prof, image):
+        return prof.drawImage(image=image, method='no_pixel', center=star.image_pos)
+    star = mod.fit(star, draw_func=draw_func)
     star = psf.reflux(star)
     print('Flux after fit 2:',star.fit.flux)
     np.testing.assert_almost_equal(star.fit.flux/influx, 1.0, decimal=3)
@@ -1813,11 +1814,11 @@ def test_color():
 
 
 @timer
-def test_convert_func():
-    """Test PixelGrid fitting with a non-trivial convert_func
+def test_draw_func():
+    """Test PixelGrid fitting with a nontrivial drawing callback.
     """
 
-    # This is the kind of convert_func that might be used by ConvolvePSF
+    # These are the kinds of profile transformations a drawing callback might apply.
     # Start without noise and where the image is exactly representable by the converted PixelGrid.
 
     optics = galsim.OpticalPSF(lam=500, diam=8,
@@ -1826,7 +1827,7 @@ def test_convert_func():
     gauss = galsim.Gaussian(sigma=0.2)
     delta = galsim.DeltaFunction()
 
-    convert_funcs = [
+    profile_funcs = [
         lambda prof: prof,
         lambda prof: prof.shear(g1=0.2, g2=-0.05),
         lambda prof: prof.dilate(1.12),
@@ -1845,16 +1846,18 @@ def test_convert_func():
     model_im /= model_im.array.sum()
     model_ii = galsim.InterpolatedImage(model_im, x_interpolant=interp, use_true_center=False)
 
-    for k, convert_func in enumerate(convert_funcs):
-        print('Test convert_func #',k)
-        prof = convert_func(model_ii)
+    for k, profile_func in enumerate(profile_funcs):
+        print('Test draw_func #',k)
+        prof = profile_func(model_ii)
 
         star = piff.Star.makeTarget(x=0, y=0, u=0, v=0, scale=0.2, stamp_size=32, flux=flux)
         prof.withFlux(flux).drawImage(image=star.image, center=star.image_pos, method='no_pixel')
 
         mod = piff.PixelGrid(scale, size, interp)
         star1 = mod.initialize(star).withFlux(flux=np.sum(star.image.array))
-        star1 = mod.fit(star1, convert_func=convert_func)
+        def draw_func(prof, image):
+            return profile_func(prof).drawImage(image=image, method='no_pixel', center=star.image_pos)
+        star1 = mod.fit(star1, draw_func=draw_func)
         print('true params = ',model_im.array.ravel())
         print('fitted params = ',star1.fit.params)
         np.testing.assert_allclose(star1.fit.params, model_im.array.ravel(), rtol=2.e-3)
@@ -2108,7 +2111,7 @@ def test_solution_io():
                                     properties={'chipnum': 0}).withFlux(10.)
         star.image.array[3:6, 3:6] = [[.2, .4, .2], [.4, 6., .4], [.2, .4, .2]]
         initialized, _ = psf.initialize_params([star])
-        psf.stars, _ = psf.single_iteration(initialized, None, None, None)
+        psf.stars, _ = psf.single_iteration(initialized, None, None)
         assert psf.stars[0].fit.params.shape == (9,)
         if interp_type == 'Fixed':
             np.testing.assert_array_equal(interp.mean, initialized[0].fit.params)
@@ -2139,7 +2142,7 @@ if __name__ == '__main__':
     test_des2()
     test_var()
     test_color()
-    test_convert_func()
+    test_draw_func()
     test_convergence_centering_failed()
     test_too_small()
     test_matching_pixelgrid()

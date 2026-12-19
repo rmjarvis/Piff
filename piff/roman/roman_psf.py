@@ -384,7 +384,7 @@ class RomanOpticalModel(Model):
         fit = star.fit.newParams(params, params_var=params_var, num=self._num)
         return Star(star.data, fit)
 
-    def fit(self, star, logger=None, convert_func=None, draw_method=None):
+    def fit(self, star, logger=None, draw_func=None):
         # We usually batch the stars in groups by SCA and do the fitting calculation
         # together for efficiency of building the adjusted sample-point profiles.  So this
         # function is rarely used.  However, it's part of the Interp API, so just
@@ -392,41 +392,39 @@ class RomanOpticalModel(Model):
         return self.fit_many(
             [star],
             logger=logger,
-            convert_funcs=[convert_func],
-            draw_method=draw_method,
+            draw_funcs=[draw_func],
         )[0]
 
     @staticmethod
-    def _fit_sca_group_worker(model, sca, stars, convert_funcs, draw_method, logger):
+    def _fit_sca_group_worker(model, sca, stars, draw_funcs, logger):
         fit_group, mean_params, sample_profiles = model._fit_sca_group(
             sca,
             stars,
-            convert_funcs=convert_funcs,
+            draw_funcs=draw_funcs,
             logger=logger,
-            draw_method=draw_method,
         )
         return sca, fit_group, mean_params, sample_profiles
 
-    def fit_many(self, stars, logger=None, convert_funcs=None, draw_method=None):
+    def fit_many(self, stars, logger=None, draw_funcs=None):
         logger = LoggerWrapper(logger)
 
         if len(stars) == 0:
             self._last_sca_mean = {}
             return []
 
-        if convert_funcs is None:
-            convert_funcs = [None] * len(stars)
-        elif len(convert_funcs) != len(stars):
-            raise ValueError("len(convert_funcs) must match len(stars)")
+        if draw_funcs is None:
+            draw_funcs = [None] * len(stars)
+        elif len(draw_funcs) != len(stars):
+            raise ValueError("len(draw_funcs) must match len(stars)")
 
         grouped = {}
-        for i, (star, convert_func) in enumerate(zip(stars, convert_funcs)):
+        for i, (star, draw_func) in enumerate(zip(stars, draw_funcs)):
             sca = _get_sca(star)
             if sca not in grouped:
-                grouped[sca] = {'indices': [], 'stars': [], 'convert_funcs': []}
+                grouped[sca] = {'indices': [], 'stars': [], 'draw_funcs': []}
             grouped[sca]['indices'].append(i)
             grouped[sca]['stars'].append(star)
-            grouped[sca]['convert_funcs'].append(convert_func)
+            grouped[sca]['draw_funcs'].append(draw_func)
 
         args = []
         for sca, group in grouped.items():
@@ -437,7 +435,7 @@ class RomanOpticalModel(Model):
                 {sca: self._corner_cache[sca]} if sca in self._corner_cache else {}
             )
             args.append(
-                (worker_model, sca, group['stars'], group['convert_funcs'], draw_method)
+                (worker_model, sca, group['stars'], group['draw_funcs'])
             )
 
         fit_results = run_multi(
@@ -457,13 +455,13 @@ class RomanOpticalModel(Model):
             wcs = stars[indices[0]].image.wcs
             self._corner_cache[sca] = (mean_params, wcs, sample_profiles)
             # Output the stars in the same order as input, so they stay matched with
-            # convert_funcs array if there is one.
+            # draw_funcs array if there is one.
             for i, star in zip(indices, fit_group):
                 out[i] = star
         self._last_sca_mean = sca_mean
         return out
 
-    def _fit_sca_group(self, sca, stars, convert_funcs, logger=None, draw_method=None):
+    def _fit_sca_group(self, sca, stars, draw_funcs, logger=None):
         ref = stars[0]
         params = ref.fit.get_params(self._num)
 
@@ -475,16 +473,16 @@ class RomanOpticalModel(Model):
         # Also set up an empty Jacobian array for each to be filled in below.
         nparam = len(params)
         group_data = []
-        for star, convert_func in zip(stars, convert_funcs):
+        for star, draw_func in zip(stars, draw_funcs):
             image = star.image.array
             weight = star.weight.array
             base_image = self._draw_model_image_from_samples(
-                    star, sample_base_profiles, convert_func)
+                    star, sample_base_profiles, draw_func)
             resid = image - base_image
             sw = np.sqrt(weight.ravel())
             bw = resid.ravel() * sw
             jac = np.empty((image.size, nparam), dtype=float)
-            group_data.append((star, convert_func, weight, sw, bw, jac, base_image))
+            group_data.append((star, draw_func, weight, sw, bw, jac, base_image))
 
         # Build the Jacobians using finite differences.
         steps = 0.05 * np.maximum(np.abs(params), 0.02)  # min step = 1.e-3
@@ -494,19 +492,20 @@ class RomanOpticalModel(Model):
             sample_plus_profiles = self._get_sample_profiles(ref, p1, cache=False, sca=sca)
             scale = 1.0 / step
             # Use these adjusted sample profiles for all stars on the SCA.
-            for star, convert_func, _, _, _, jac, base_image in group_data:
-                im1 = self._draw_model_image_from_samples(star, sample_plus_profiles, convert_func)
+            for star, draw_func, _, _, _, jac, base_image in group_data:
+                im1 = self._draw_model_image_from_samples(star, sample_plus_profiles,
+                                                          draw_func)
                 jac[:, i] = ((im1 - base_image) * scale).ravel()
 
         # Build one SCA-level normal equation from all stars.
         ata_sum = np.zeros((nparam, nparam), dtype=float)
         atb_sum = np.zeros(nparam, dtype=float)
         solved = []
-        for star, convert_func, weight, sw, bw, jac, _ in group_data:
+        for star, draw_func, weight, sw, bw, jac, _ in group_data:
             aw = jac * sw[:, np.newaxis]
             ata_sum += aw.T.dot(aw)
             atb_sum += aw.T.dot(bw)
-            solved.append((star, convert_func, weight))
+            solved.append((star, draw_func, weight))
 
         # Solve once for a single SCA parameter vector.
         sca_params, var = self._solve_normal_equations(ata_sum, atb_sum, params)
@@ -514,9 +513,9 @@ class RomanOpticalModel(Model):
 
         # Compute the final model and chisq for each star.
         out = []
-        for star, convert_func, weight in solved:
+        for star, draw_func, weight in solved:
             model_image = self._draw_model_image_from_samples(
-                    star, sample_sca_profiles, convert_func)
+                    star, sample_sca_profiles, draw_func)
             chisq = np.sum(weight * (star.image.array - model_image) ** 2)
             dof = np.count_nonzero(weight) - 3
             out.append(
@@ -543,13 +542,14 @@ class RomanOpticalModel(Model):
         sample_profiles = self._get_sample_profiles(star, params, cache=cache)
         return self._interpolate_samples(star, sample_profiles)
 
-    def _draw_model_image_from_samples(self, star, sample_profiles, convert_func):
+    def _draw_model_image_from_samples(self, star, sample_profiles, draw_func):
         prof = self._interpolate_samples(star, sample_profiles)
         prof = prof._shift(*star.fit.center) * star.fit.flux
-        if convert_func is not None:
-            prof = convert_func(prof)
         image = star.image.copy()
-        PSF._draw_profile(prof, image, self._method, star.image_pos, star, self.flat_bandpass)
+        if draw_func is None:
+            PSF._draw_profile(prof, image, self._method, star, self.flat_bandpass)
+        else:
+            draw_func(prof, image)
         return image.array
 
     def _get_sample_profiles(self, star, params, cache=True, sca=None):
@@ -757,7 +757,7 @@ class RomanOpticsPSF(PSF):
 
         return stars, nremoved
 
-    def single_iteration(self, stars, logger, convert_funcs, draw_method):
+    def single_iteration(self, stars, logger, draw_funcs):
         self.model.initialize_iteration()
         all_stars = list(stars)
 
@@ -765,17 +765,16 @@ class RomanOpticsPSF(PSF):
             k for k, star in enumerate(stars) if not star.is_flagged and not star.is_reserve
         ]
         fit_stars = [stars[k] for k in fit_indices]
-        fit_convert_funcs = (
+        fit_draw_funcs = (
             [None] * len(fit_stars)
-            if convert_funcs is None
-            else [convert_funcs[k] for k in fit_indices]
+            if draw_funcs is None
+            else [draw_funcs[k] for k in fit_indices]
         )
 
         new_fit_stars = self.model.fit_many(
             fit_stars,
             logger=logger,
-            draw_method=draw_method,
-            convert_funcs=fit_convert_funcs,
+            draw_funcs=fit_draw_funcs,
         )
         for k, new_star in zip(fit_indices, new_fit_stars):
             all_stars[k] = new_star

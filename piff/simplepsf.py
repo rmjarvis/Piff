@@ -177,7 +177,7 @@ class SimplePSF(PSF):
 
         return stars, nremoved
 
-    def single_iteration(self, stars, logger, convert_funcs, draw_method):
+    def single_iteration(self, stars, logger, draw_funcs):
         logger = LoggerWrapper(logger)
 
         if not self.interp.fit_parameters:
@@ -190,16 +190,15 @@ class SimplePSF(PSF):
 
         nremoved = 0  # For this iteration
         use_stars = []  # Just the stars we want to use for fitting.
-        use_convert_funcs = []  # Conversion functions corresponding to use_stars.
+        use_draw_funcs = []  # Drawing functions corresponding to use_stars.
         all_stars = []  # All the stars (with appropriate flags as necessary)
         for k, star in enumerate(stars):
             if not star.is_flagged and not star.is_reserve:
                 try:
-                    convert_func = None if convert_funcs is None else convert_funcs[k]
-                    star = fit_fn(star, logger=logger, convert_func=convert_func,
-                                  draw_method=draw_method)
+                    draw_func = None if draw_funcs is None else draw_funcs[k]
+                    star = fit_fn(star, logger=logger, draw_func=draw_func)
                     use_stars.append(star)
-                    use_convert_funcs.append(convert_func)
+                    use_draw_funcs.append(draw_func)
                 except Exception as e:
                     logger.warning("Failed fitting star at %s.", star.image_pos)
                     logger.warning("Excluding it from this iteration.")
@@ -222,8 +221,8 @@ class SimplePSF(PSF):
                 trial_stars = interp.interpolateList(
                     use_stars, reconstruct_params=self.model.reconstruct_params)
                 chisq = 0.
-                for star, convert_func in zip(trial_stars, use_convert_funcs):
-                    resid = self.model.residual(star, convert_func, draw_method)
+                for star, draw_func in zip(trial_stars, use_draw_funcs):
+                    resid = self.model.residual(star, draw_func)
                     chisq += np.dot(resid, resid)
                 return chisq
 

@@ -856,7 +856,7 @@ def test_psf():
     np.testing.assert_raises(NotImplementedError, psf.drawStarList, [star])
     np.testing.assert_raises(NotImplementedError, psf._drawStar, star)
     np.testing.assert_raises(NotImplementedError, psf._getProfile, star)
-    np.testing.assert_raises(NotImplementedError, psf.single_iteration, [star], None, None, None)
+    np.testing.assert_raises(NotImplementedError, psf.single_iteration, [star], None, None)
     with np.testing.assert_raises(NotImplementedError):
         psf.fit_center
 

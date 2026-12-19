@@ -220,7 +220,7 @@ class PSF(object):
         # behavior is just to return the input stars list.
         return stars, 0
 
-    def single_iteration(self, stars, logger, convert_funcs, draw_method):
+    def single_iteration(self, stars, logger, draw_funcs):
         """Perform a single iteration of the solver.
 
         Note that some object might fail at some point in the fitting, so some objects can be
@@ -229,11 +229,8 @@ class PSF(object):
 
         :param stars:           The list of stars to use for constraining the PSF.
         :param logger:          A logger object for logging progress.
-        :param convert_funcs:   An optional list of function to apply to the profiles being fit
-                                before drawing it onto the image.  If not None, it should be the
-                                same length as stars.
-        :param draw_method:     The method to use with the GalSim drawImage command. If None,
-                                use the default method for the PSF model being fit.
+        :param draw_funcs:      Optional list of functions ``draw_func(prof, image)``
+                                to draw the candidate profiles, one per star.
 
         :returns: an updated list of all_stars, nremoved
         """
@@ -397,8 +394,7 @@ class PSF(object):
             nremoved = 0
         return stars, nremoved
 
-    def fit(self, stars, wcs=None, pointing=None, logger=None,
-            convert_funcs=None, draw_method=None):
+    def fit(self, stars, wcs=None, pointing=None, logger=None, draw_funcs=None):
         """Fit interpolated PSF model to star data using standard sequence of operations.
 
         :param stars:           A list of Star instances.
@@ -406,12 +402,8 @@ class PSF(object):
         :param pointing:        A galsim.CelestialCoord object giving the telescope pointing.
                                 [deprecated]
         :param logger:          A logger object for logging debug info. [default: None]
-        :param convert_funcs:   An optional list of function to apply to the profiles being fit
-                                before drawing it onto the image.  This is used by composite PSFs
-                                to isolate the effect of just this model component.  If provided,
-                                it should be the same length as stars. [default: None]
-        :param draw_method:     The method to use with the GalSim drawImage command. If not given,
-                                use the default method for the PSF model being fit. [default: None]
+        :param draw_funcs:      Optional list of functions ``draw_func(prof, image)``
+                                to draw the candidate profiles, one per star. [default: None]
         """
         from .config import LoggerWrapper
         logger = LoggerWrapper(logger)
@@ -454,7 +446,7 @@ class PSF(object):
 
             # Run a single iteration of the fitter.
             # Different PSF types do different things here.
-            stars, iter_nremoved = self.single_iteration(stars, logger, convert_funcs, draw_method)
+            stars, iter_nremoved = self.single_iteration(stars, logger, draw_funcs)
 
             # Update estimated poisson noise
             signals = self.drawStarList(stars)
@@ -771,18 +763,18 @@ class PSF(object):
         """
         prof, method = self._getProfile(star)
         image = star.image.copy()
-        self._draw_profile(prof, image, method, star.image_pos, star, self.flat_bandpass)
+        self._draw_profile(prof, image, method, star, self.flat_bandpass)
         return Star(star.data.withNew(image=image), star.fit)
 
     @staticmethod
-    def _draw_profile(prof, image, method, center, star, flat_bandpass):
+    def _draw_profile(prof, image, method, star, flat_bandpass):
         """Draw a profile using the correct function depending on whether it is chromatic.
         """
         if isinstance(prof, galsim.ChromaticObject):
-            (prof * star.data.sed_eff).drawImage(flat_bandpass, image=image, method=method,
-                                                 center=center)
+            return (prof * star.data.sed_eff).drawImage(flat_bandpass, image=image, method=method,
+                                                        center=star.image_pos)
         else:
-            prof.drawImage(image=image, method=method, center=center)
+            return prof.drawImage(image=image, method=method, center=star.image_pos)
 
     def _getProfile(self, star):
         prof, method = self._getRawProfile(star)

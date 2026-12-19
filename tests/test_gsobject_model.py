@@ -266,9 +266,10 @@ def test_simple():
         model = piff.GSObjectModel(fiducial, fastfit=False, include_pixel=True)
         star = model.initialize(fiducial_star)
         star = model.fit(star, fastfit=True)  # Get better results with one round of fastfit.
-        # Use a no op convert_func, just to touch that branch in the code.
-        convert_func = lambda prof: prof
-        star = model.fit(star, convert_func=convert_func)
+        # A drawing callback produces the same fit as the usual drawing path.
+        def draw_func(prof, image):
+            return prof.drawImage(image=image, method='auto', center=star.image_pos)
+        star = model.fit(star, draw_func=draw_func)
         star = psf1.reflux(star)
         star = psf1.reflux(star)
         fit = star.fit
@@ -1151,7 +1152,7 @@ def test_fail():
         stars, _ = psf.initialize_params([star3], logger=cl.logger)
         with np.testing.assert_raises(RuntimeError):
             # Raises an error that all stars were flagged
-            psf.single_iteration(stars, logger=cl.logger, convert_funcs=None, draw_method=None)
+            psf.single_iteration(stars, logger=cl.logger, draw_funcs=None)
     assert "Failed fitting star" in cl.output
     print('5')
 
@@ -1195,7 +1196,7 @@ def test_fail():
     star = model.initialize(star1)
     params = model._get_params(star)
     params[3] = -0.1
-    resid = model._resid(params, star, convert_func=None, draw_method=None)
+    resid = model._resid(params, star, draw_func=None)
     np.testing.assert_array_equal(resid, np.ones_like(resid) * 1.e300)
     print('7b')
 

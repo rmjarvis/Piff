@@ -1,6 +1,5 @@
 import pickle
 import os
-from functools import partial
 
 import galsim
 import numpy as np
@@ -194,9 +193,10 @@ def test_chisq():
             weight.fill(4.)
             weight.array[0, :2] = 0
             star = piff.Star(star.data.withNew(image=image+0.01, weight=weight), star.fit)
-            measured = model.chisq(star, convert_func=partial(galsim.Convolve, kernel,
-                                                             gsparams=gsparams),
-                                   draw_method='no_pixel')
+            def draw_func(prof, image):
+                return galsim.Convolve(prof, kernel, gsparams=gsparams).drawImage(
+                    image=image, method='no_pixel', center=star.image_pos)
+            measured = model.chisq(star, draw_func=draw_func)
             x, y = np.meshgrid(
                 np.arange(image.bounds.xmin, image.bounds.xmax+1)-star.x,
                 np.arange(image.bounds.ymin, image.bounds.ymax+1)-star.y)
@@ -223,9 +223,7 @@ def test_chisq():
             initial_fit = star.fit.newParams(np.array(moments)+[0.001, 0.001, 0.],
                                              chisq=-1., dof=-1)
             initial = piff.Star(star.data, initial_fit)
-            fitted = model.fit(
-                initial, convert_func=partial(galsim.Convolve, kernel, gsparams=gsparams),
-                draw_method='no_pixel')
+            fitted = model.fit(initial, draw_func=draw_func)
             assert np.any(fitted.fit.params != initial.fit.params)
             profile = model.getProfile(fitted.fit.params).shift(center)*fitted.fit.flux
             rendered = galsim.Convolve(profile, kernel, gsparams=gsparams).drawImage(
@@ -308,8 +306,11 @@ def test_no_improving_step():
     gaussian(np.diag([0.035, 0.041]), flux=100.).drawImage(
         image=star.image, center=star.image_pos)
     star = piff.Star(star.data, star.fit.withNew(chisq=-1., dof=-1))
-    convert_func = partial(galsim.Convolve, galsim.Gaussian(sigma=0.2))
-    fitted = model.fit(star, convert_func=convert_func)
+    kernel = galsim.Gaussian(sigma=0.2)
+    def draw_func(prof, image):
+        return galsim.Convolve(prof, kernel).drawImage(image=image, method='auto',
+                                                       center=star.image_pos)
+    fitted = model.fit(star, draw_func=draw_func)
     np.testing.assert_array_equal(fitted.fit.params, [0, 0, 0])
 
     # Even though this component didn't change, the chisq and dof are updated correctly.
@@ -324,7 +325,7 @@ def test_no_improving_step():
     # class rather than GaussianBlur.fit.
     psf = piff.SimplePSF(model, piff.BasisPolynomial(order=0))
     initialized, _ = psf.initialize_params([star])
-    fitted, removed = psf.single_iteration(initialized, None, [convert_func], None)
+    fitted, removed = psf.single_iteration(initialized, None, [draw_func])
     assert removed == 0
     np.testing.assert_array_equal(fitted[0].fit.params, [0., 0., 0.])
 

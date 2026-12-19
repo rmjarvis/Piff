@@ -212,27 +212,21 @@ class PixelGrid(Model):
         fit = star.fit.newParams(params=params, num=self._num)
         return Star(star.data, fit)
 
-    def fit(self, star, logger=None, convert_func=None, draw_method=None):
+    def fit(self, star, logger=None, draw_func=None):
         """Fit the Model to the star's data to yield iterative improvement on its PSF parameters
         and uncertainties.
 
         :param star:            A Star instance
         :param logger:          A logger object for logging debug info. [default: None]
-        :param convert_func:    An optional function to apply to the profile being fit before
-                                drawing it onto the image.  This is used by composite PSFs to
-                                isolate the effect of just this model component. [default: None]
-        :param draw_method:     The method to use with the GalSim drawImage command to determine
-                                the residuals. [PixelGrid always uses 'no_pixel'; this parameter
-                                is only present for API compatibility.  It must be either None
-                                or 'no_pixel'.]
+        :param draw_func:       Optional function to draw a candidate profile in a composite PSF.
+                                [default: None]
 
         :returns: a new Star instance with updated fit information
         """
         from .config import LoggerWrapper
-        assert draw_method in (None, 'no_pixel')
         logger = LoggerWrapper(logger)
         # Get chisq Taylor expansion for linearized model
-        star1 = self.chisq(star, logger=logger, convert_func=convert_func)
+        star1 = self.chisq(star, logger=logger, draw_func=draw_func)
 
         # The chisq function calculates A and b where
         #
@@ -286,7 +280,7 @@ class PixelGrid(Model):
         self.normalize(star)
         return star
 
-    def chisq(self, star, logger=None, convert_func=None, draw_method=None):
+    def chisq(self, star, logger=None, draw_func=None):
         """Calculate dependence of chi^2 = -2 log L(D|p) on PSF parameters for single star.
         as a quadratic form chi^2 = dp^T AT A dp - 2 bT A dp + chisq,
         where dp is the shift in fitting coordinates (the full grid if transform_params is None).
@@ -296,18 +290,12 @@ class PixelGrid(Model):
 
         :param star:            A Star instance
         :param logger:          A logger object for logging debug info. [default: None]
-        :param convert_func:    An optional function to apply to the profile being fit before
-                                drawing it onto the image.  This is used by composite PSFs to
-                                isolate the effect of just this model component. [default: None]
-        :param draw_method:     The method to use with the GalSim drawImage command to determine
-                                the residuals. [PixelGrid always uses 'no_pixel'; this parameter
-                                is only present for API compatibility.  It must be either None
-                                or 'no_pixel'.]
+        :param draw_func:       Optional function to draw a candidate profile in a composite PSF.
+                                [default: None]
 
         :returns: a new Star instance with updated fit parameters. (esp. A,b)
         """
         from .config import LoggerWrapper
-        assert draw_method in (None, 'no_pixel')
         logger = LoggerWrapper(logger)
         logger.debug('Start chisq function')
         logger.debug('initial params = %s',star.fit.get_params(self._num))
@@ -316,41 +304,21 @@ class PixelGrid(Model):
         prof = self.getProfile(star.fit.get_params(self._num), star=star)._shift(*star.fit.center)
         logger.debug('prof.flux = %s',prof.flux)
 
-        # My idea for doing composite functions is that at this point in the calculation, we
-        # could apply a function to prof to convert it to the full effective PSF profile.
-        # This function could be passed as an optional extra argument to the fit and chisq
-        # functions.  (The default would just be `lambda prof:prof`.)
-        # E.g. in a Sum context, this function could be
-        #    convert_func = `lambda prof: galsim.Sum(prof, *other_profiles)`
-        # Then at this point in the chisq function (and comparable places for other profiles),
-        # we would call:
-        #    prof = convert_func(prof)
-        # The draw function below would then draw the full composite profile, not just the
-        # PixelGrid profile.
-
-        if convert_func is not None:
-            prof = convert_func(prof)
-            logger.debug(f'converted prof = {prof}')
-
-        # Adjust the image now so that we can draw it in pixel coordinates, rather than letting
-        # galsim.drawImage do the adjustment each time for each component, which would be
-        # incredibly slow.
         image = star.image.copy()
-        offset = prof._adjust_offset(image.bounds, galsim.PositionD(0,0), star.image_pos, False)
-        image._shift(-image.center)
-        image.wcs = galsim.PixelScale(1.0)
-
-        # Draw the profile.
-        prof = star.data.local_wcs.profileToImage(prof, offset=offset)
-        if (convert_func is None or
-                (prof.is_analytic_x and not isinstance(prof, galsim.Convolution))):
-            draw_real = True
+        if draw_func is None:
+            # Adjust the image now so that we can draw it in pixel coordinates, rather than letting
+            # galsim.drawImage do the adjustment each time for each component, which would be
+            # incredibly slow.
+            offset = prof._adjust_offset(image.bounds, galsim.PositionD(0,0), star.image_pos, False)
+            image._shift(-image.center)
+            image.wcs = galsim.PixelScale(1.0)
+            prof = star.data.local_wcs.profileToImage(prof, offset=offset)
             prof._drawReal(image)
         else:
-            # If the convert func turns this into a Convolution, or something else that isn't
-            # analytic in real space, then use FFT drawing.
-            draw_real = False
-            prof.drawFFT(image)
+            # If there is a draw_func, use that.
+            # Note -- TransformPSF can use the same optimization done above when the
+            # transformation is achromatic to make repeated draws fast.
+            draw_func(prof, image)
         logger.debug('drawn flux = %s',image.array.sum())
         model = image.array.ravel() * star.fit.flux
 
@@ -378,33 +346,20 @@ class PixelGrid(Model):
         basis_profile, basis_shifts = self._getBasisProfile()
         du, dv = basis_shifts
 
-        if convert_func is not None:
-            # In this case we need the basis_profile to have the right scale (rather than
-            # incorporate it into the jacobian) so that convert_func will have the right size.
+        if draw_func is not None:
+            # Draw each basis profile in world coordinates using the same callback as the model.
+            # Include the stellar centroid so the basis images represent the model derivatives.
             basis_profile = basis_profile.dilate(self.scale)
             logger.debug(f'basis_profile = {basis_profile}')
-            # Find the net shift from the star.fit.center and the offset.
-            jac = star.data.local_wcs.jacobian().inverse().getMatrix()
-            jac_det = abs(jac[0,0]*jac[1,1] - jac[0,1]*jac[1,0])
-            dx = jac[0,0]*u0 + jac[0,1]*v0 + offset.x
-            dy = jac[1,0]*u0 + jac[1,1]*v0 + offset.y
-            du = du.ravel() * self.scale
-            dv = dv.ravel() * self.scale
+            du = du.ravel() * self.scale + u0
+            dv = dv.ravel() * self.scale + v0
             for k, duk, dvk in zip(range(self._nparams), du,dv):
                 prof = basis_profile._shift(duk,dvk)
-                prof = convert_func(prof)
-                if draw_real:
-                    prof._drawReal(image, jac, (dx,dy), 1.)
-                    # Equivalent to:
-                    #prof = galsim._Transform(prof, jac, (dx,dy), 1./jac_det)
-                    #prof.drawReal(image)
-                else:
-                    prof = galsim._Transform(prof, jac, (dx,dy), 1./jac_det)
-                    prof.drawFFT(image)
+                draw_func(prof, image)
                 A[:,k] = image.array.ravel()[mask]
         else:
             if 0:
-                # When we don't have the convert_func step, this calculation can be sped up
+                # When we don't have a drawing callback, this calculation can be sped up
                 # fairly significantly.  If we wanted to use only GalSim method, then this is
                 # how we would do it.  We can combine both the scale and the initial shift
                 # into the parameters that we pass to _drawReal, which saves time.
