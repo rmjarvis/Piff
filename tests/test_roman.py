@@ -527,7 +527,7 @@ def test_singlechip_cache():
     }
     with fast_pupil_bin():
         bandpass = galsim.roman.getBandpass('F158')
-        wcs = {0: galsim.PixelScale(0.11), 1: galsim.PixelScale(0.11)}
+        wcs = {chipnum: galsim.PixelScale(0.11) for chipnum in range(3)}
         objects = []
         for chipnum, sca in [(0, 5), (1, 6)]:
             truth_config = galsim.config.CleanConfig(config)
@@ -541,11 +541,14 @@ def test_singlechip_cache():
             targets, _ = truth.initialize_params(targets, piff.config.LoggerWrapper(None))
             objects.extend(truth.drawStarList(targets))
 
+        # Chip 2 has no stars, so its fit fails while the other chips still succeed.
         # Completed fits must not keep the large optical grids alive across SCAs.
         psf = piff.PSF.process(config)
         psf.set_context(wcs, bandpass=bandpass)
         psf.fit(objects)
-        for chip_psf in psf.psf_by_chip.values():
+        assert psf.psf_by_chip[2] is None
+        chip_psfs = [psf.psf_by_chip[0], psf.psf_by_chip[1]]
+        for chip_psf in chip_psfs:
             optical = chip_psf.components[0].components[0].model
             assert not optical._corner_cache
 
@@ -559,7 +562,15 @@ def test_singlechip_cache():
         for star, model in zip(interleaved, rendered):
             assert model['chipnum'] == star['chipnum']
             np.testing.assert_allclose(model.image.array, star.image.array, atol=1.e-4)
-        for chip_psf in psf.psf_by_chip.values():
+        for chip_psf in chip_psfs:
+            assert not chip_psf.components[0].components[0].model._corner_cache
+
+        # The cache can also be cleared manually if necessary.
+        before = [psf.drawStar(star) for star in interleaved]
+        for chip_psf in chip_psfs:
+            assert chip_psf.components[0].components[0].model._corner_cache
+        psf.clear_cache()
+        for chip_psf in chip_psfs:
             assert not chip_psf.components[0].components[0].model._corner_cache
 
         # StarImages releases caches with and without refitting stellar fluxes and positions,
@@ -571,7 +582,7 @@ def test_singlechip_cache():
                 assert star['chipnum'] == original['chipnum']
                 assert star.image_pos == original.image_pos
                 np.testing.assert_allclose(model.image.array, star.image.array, atol=1.e-4)
-            for chip_psf in psf.psf_by_chip.values():
+            for chip_psf in chip_psfs:
                 assert not chip_psf.components[0].components[0].model._corner_cache
 
 
