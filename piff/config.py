@@ -21,6 +21,7 @@ import os
 import galsim
 import logging
 import copy
+import io
 
 
 # Add a logging level between INFO and DEBUG
@@ -137,11 +138,11 @@ def copy_config(config, logger=None):
     :param config:      The full configuration dict, before input/model processing.
     :param logger:      A logger object for logging progress. [default: None]
     """
-    import ruamel.yaml
     from .util import ensure_dir
 
     if 'copy_config' not in config['output']:
         return
+
     # Resolve paths on a separate dict so parser caches do not enter the saved YAML.
     base = galsim.config.CleanConfig(config)
     file_name = galsim.config.ParseValue(base['output'], 'copy_config', base, str)[0]
@@ -149,11 +150,16 @@ def copy_config(config, logger=None):
         directory = galsim.config.ParseValue(base['output'], 'dir', base, str)[0]
         file_name = os.path.join(directory, file_name)
     ensure_dir(file_name)
-    writer = ruamel.yaml.YAML()
-    writer.preserve_quotes = True
-    writer.indent(mapping=4, sequence=4, offset=2)
+
     with open(file_name, 'w') as fout:
-        writer.dump(config, fout)
+        if type(config) is dict:
+            yaml.safe_dump(config, fout, sort_keys=False, indent=4)
+        else:
+            import ruamel.yaml
+            writer = ruamel.yaml.YAML()
+            writer.preserve_quotes = True
+            writer.indent(mapping=4, sequence=4, offset=2)
+            writer.dump(config, fout)
     LoggerWrapper(logger).info('Wrote configuration to %s', file_name)
 
 
@@ -243,6 +249,7 @@ def piffify(config, logger=None):
     :param logger:      A logger object for logging progress. [default: None]
     """
     from .output import Output
+    from .util import ensure_dir
 
     config = copy.deepcopy(config)
 
@@ -255,9 +262,17 @@ def piffify(config, logger=None):
         logger = setup_logger(verbose=verbose)
 
     copy_config(config, logger)
+
+    # If we used ruamel to load the config, then we don't need its preserved comments
+    # and different value types. Serializing through yaml safe_load cleans it up.
+    if type(config) is not dict:
+        import ruamel.yaml
+        stream = io.StringIO()
+        ruamel.yaml.YAML().dump(config, stream)
+        config = yaml.safe_load(stream.getvalue())
+
     handler = None
     if 'log_file' in config:
-        from .util import ensure_dir
         log_file = galsim.config.ParseValue(config, 'log_file', config, str)[0]
         ensure_dir(log_file)
         handler = logging.FileHandler(log_file)
