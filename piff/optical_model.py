@@ -171,7 +171,7 @@ class Optical(Model):
 
     def __init__(self, template=None, gsparams=None, atmo_type='VonKarman', logger=None, **kwargs):
         from .config import LoggerWrapper
-        self.logger = LoggerWrapper(logger)
+        logger = LoggerWrapper(logger)
         self.set_num(None)
 
         # If pupil_angle and strut angle are provided as strings, eval them.
@@ -244,7 +244,7 @@ class Optical(Model):
         if 'mirror_figure_im' in self.kwargs:
             mirror_figure_im = self.kwargs['mirror_figure_im']
             if isinstance(mirror_figure_im, str):
-                self.logger.debug('Loading mirror_figure_im from {0}'.format(mirror_figure_im))
+                logger.debug('Loading mirror_figure_im from {0}'.format(mirror_figure_im))
                 mirror_figure_im = galsim.fits.read(mirror_figure_im)
             scale = self.kwargs.get('mirror_figure_scale', mirror_figure_im.scale)
             npix_v, npix_u = mirror_figure_im.array.shape

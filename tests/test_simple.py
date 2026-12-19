@@ -934,7 +934,6 @@ def test_psf():
     psf = piff.PSF.process(config, base)
     assert isinstance(psf, piff.SingleChipPSF)
     assert psf.nproc == 2
-    assert isinstance(psf.single_psf, piff.SimplePSF)
 
 @timer
 def test_load_images():
@@ -1225,6 +1224,7 @@ def test_depr_select():
 
     # This is the new API
     print('config = ',config)
+    modern_config = copy.deepcopy(config)
     piff.piffify(config, logger)
     psf1 = piff.read(psf_file)
     im1 = psf1.draw(x=23, y=34, stamp_size=16)
@@ -1237,18 +1237,14 @@ def test_depr_select():
     del config['select']
     config = galsim.config.CleanConfig(config)
     print('config = ',config)
+    original_config = copy.deepcopy(config)
     with CaptureLog(level=1) as cl:
         piff.piffify(config, cl.logger)
     assert "WARNING: Items [" in cl.output
     assert "] should now be in the 'select' field of the config file." in cl.output
     assert 'hsm_size_reject is deprecated as of version 1.8' in cl.output
     assert 'max_snr is deprecated as of version 1.7' in cl.output
-    assert 'hsm_size_reject' not in config['input']
-    assert 'hsm_size_reject' not in config['select']
-    assert config['select']['size_reject'] == 20.
-    assert 'max_snr' not in config['input']
-    assert 'max_snr' not in config['select']
-    assert config['select']['max_snr_weight'] == 200.
+    assert config == original_config
     psf2 = piff.read(psf_file)
     print('len2 = ',len(psf2.stars))
     assert len(psf1.stars) == len(psf2.stars)
@@ -1256,6 +1252,7 @@ def test_depr_select():
     np.testing.assert_allclose(im2.array, im1.array)
 
     # Also ok for some items to be in select, but erroneously put some in input.
+    config = modern_config
     config['input']['min_snr'] = config['select'].pop('min_snr')
     config['input']['max_snr_weight'] = config['select'].pop('max_snr_weight')
     config = galsim.config.CleanConfig(config)

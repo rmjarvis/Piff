@@ -258,19 +258,19 @@ def test_basic():
         image_pos = input.getRawImageData(i).image_pos
         assert len(image_pos) == 100
 
-    # Filename shorthand must follow the same per-image parsing as explicit dicts.
+    # Filename shorthand uses the same per-image parsing and dir resolution.
     file_keys = ['image_file_name', 'cat_file_name', 'weight_file_name',
                  'badpix_file_name', 'sky_file_name']
     base = {
-        'image': {'type': 'List_str', 'items': ['input/test_input_image_%02d.fits' % i
+        'image': {'type': 'List_str', 'items': ['test_input_image_%02d.fits' % i
                                           for i in range(2)]},
-        'cat': {'type': 'List_str', 'items': ['input/test_input_cat_%02d.fits' % i
+        'cat': {'type': 'List_str', 'items': ['test_input_cat_%02d.fits' % i
                                         for i in range(2)]},
-        'sky': 'input/test_input_sky_00.fits.fz',
+        'sky': 'test_input_sky_00.fits.fz',
         'pixel_scale': {'type': 'List_float', 'items': [0.2, 0.3]},
     }
     targets = ['image', 'cat', 'image', 'image', 'sky']
-    reference_config = {'nimages': 2, 'weight_ext': 1, 'badpix_ext': 2}
+    reference_config = {'dir': 'input', 'nimages': 2, 'weight_ext': 1, 'badpix_ext': 2}
     reference_config['wcs'] = {'type': 'PixelScale', 'scale': '$@pixel_scale'}
     for key, target in zip(file_keys, targets):
         reference_config[key] = {'type': 'Current', 'key': target}
@@ -386,14 +386,21 @@ def test_basic():
     np.testing.assert_allclose(selected_raw, expected)
     assert np.allclose([star['snr'] for star in stars], 20)
 
-    # Negative nstars is invalid (checked when the nstars logic is used).
+    # Check some invalid values.
     with np.testing.assert_raises(ValueError):
-        piff.Select.process({'nstars': -1}, objects, logger=logger)
+        piff.FlagSelect({'nstars': -1}, logger=logger)
+    with np.testing.assert_raises(ValueError):
+        piff.FlagSelect({'nstars': 0}, logger=logger)
+    with np.testing.assert_raises(ValueError):
+        piff.FlagSelect({'reserve_frac': -0.1}, logger=logger)
+    with np.testing.assert_raises(ValueError):
+        piff.FlagSelect({'reserve_frac': 1.1}, logger=logger)
+    with np.testing.assert_raises(ValueError):
+        piff.FlagSelect({'reserve_frac': 1}, logger=logger)
 
-    # If no stars, raise error
-    # (normally because all stars have errors, but easier to just limit to 0 to test this.)
+    # Rejecting every star raises an error.
     with np.testing.assert_raises(RuntimeError):
-        piff.Select.process({'nstars': 0}, objects, logger=logger)
+        piff.Select.process({'min_snr': 1.e9}, objects, logger=logger)
 
     # The base Select parameters can also use ParseValue/Current semantics with the full base.
     config = {
@@ -413,6 +420,72 @@ def test_basic():
     cutoff = np.min(selected_snr)
     assert np.count_nonzero(snr_list > cutoff) < len(stars)
     assert np.count_nonzero(snr_list >= cutoff) >= len(stars)
+
+
+@timer
+def test_nstars_per_chip():
+    """Test limiting the number of stars per chip.
+    """
+    # Use chips with different counts and don't have star list be sorted by chipnum.
+    objects = []
+    for chipnum, flux in [(3, 200), (7, 700), (3, 500), (11, 800),
+                         (7, 300), (3, 100), (7, 600), (3, 400)]:
+        star = piff.Star.makeTarget(x=flux, y=20, scale=1, stamp_size=9,
+                                   chipnum=chipnum, catalog_flux=flux)
+        image = galsim.Gaussian(sigma=1, flux=flux).drawImage(image=star.image.copy())
+        objects.append(piff.Star(star.data.withNew(image=image), star.fit))
+    config = {
+        'nstars_per_chip': 2,
+        'max_snr_weight': 0,
+    }
+    stars = piff.Select.process(config, objects)
+    assert [(s['chipnum'], s['catalog_flux']) for s in stars] == [
+        (7, 700), (3, 500), (11, 800), (7, 600), (3, 400),
+    ]
+
+    # Rejection happens first, so a rejected bright object does not consume a slot.
+    config = {
+        'nstars_per_chip': 2,
+        'max_snr_weight': 0,
+        'reject_where': 'catalog_flux == 500',
+    }
+    stars = piff.Select.process(config, objects)
+    assert [(s['chipnum'], s['catalog_flux']) for s in stars] == [
+        (3, 200), (7, 700), (11, 800), (7, 600), (3, 400),
+    ]
+
+    # Config references work, and reserve stars count toward the per-chip limit.
+    base = {
+        'limit': 2,
+        'select': {
+            'nstars_per_chip': '@limit',
+            'max_snr_weight': 0,
+            'reserve_frac': 0.5,
+            'seed': 1234,
+        },
+    }
+    stars = piff.Select.process(base['select'], objects, base=base)
+    assert len(stars) == 5
+    assert sum(s.is_reserve for s in stars) == 2
+
+    # Ranking uses raw S/N, so it doesn't get messed up by capping the snr value.
+    config = {
+        'nstars_per_chip': 2,
+        'max_snr_weight': 10,
+    }
+    stars = piff.Select.process(config, objects)
+    assert [(s['chipnum'], s['catalog_flux']) for s in stars] == [
+        (7, 700), (3, 500), (11, 800), (7, 600), (3, 400),
+    ]
+    np.testing.assert_allclose([s['snr'] for s in stars], 10)
+
+    # Check invalid values.
+    with np.testing.assert_raises(ValueError):
+        piff.Select.process({'nstars': 10, 'nstars_per_chip': 2}, objects)
+    with np.testing.assert_raises(ValueError):
+        piff.Select.process({'nstars_per_chip': -1}, objects)
+    with np.testing.assert_raises(ValueError):
+        piff.Select.process({'nstars_per_chip': 0}, objects)
 
 
 @timer
@@ -1871,9 +1944,9 @@ def test_weight():
     assert len(image_pos) == 100
     np.testing.assert_allclose(weight.array, expected_weight1)
 
-    # Both weight_file_name and badpix_file_name can be a dict using the GalSim parser
-    config['weight_file_name'] = { 'type': 'List', 'items': ['input/test_input_weight_00.fits'], }
-    config['badpix_file_name'] = { 'type': 'List', 'items': ['input/test_input_badpix_00.fits'], }
+    # Both weight_file_name and badpix_file_name can be a dict using the GalSim parser.
+    config['weight_file_name'] = {'type': 'List', 'items': ['test_input_weight_00.fits']}
+    config['badpix_file_name'] = {'type': 'List', 'items': ['test_input_badpix_00.fits']}
     input = piff.InputFiles(config, logger=logger)
     assert input.nimages == 2
     raw_data = input.getRawImageData(0)
@@ -2138,8 +2211,13 @@ def test_gain_image():
     filename_config['dir'] = 'output'
     filename_config['image_file_name'] = 'gain_science.fits'
     filename_config['cat_file_name'] = 'gain_cat.fits'
-    base = {'input': filename_config, 'gain_path': gain_name}
-    for filename in ['gain_ma*.fits', {'type': 'List', 'items': [gain_name]}, '@gain_path']:
+    # If only a relative file path, the input.dir is automatically added as usual.
+    # The absolute path is also allowed in conjunction with input.dir.
+    base = {'input': filename_config,
+            'gain_path': os.path.abspath(gain_name),
+            'gain_basename': os.path.basename(gain_name),
+            }
+    for filename in ['gain_ma*.fits', {'type': 'List', 'items': ['@gain_basename']}, '@gain_path']:
         filename_config['gain_file_name'] = filename
         loaded_stars = piff.InputFiles(filename_config, base=base).makeStars()
         assert len(loaded_stars) == len(stars)
@@ -2611,10 +2689,11 @@ def test_select_min_sep():
         piff.Select.process(galsim.config.CleanConfig(config), [objects[0], duplicate])
     assert 'All stars were rejected' in str(e.exception)
 
-    # Invalid negative min_sep should raise when min_sep logic is used.
+    # min_sep needs to be positive
     with np.testing.assert_raises(ValueError):
-        select = piff.FlagSelect({'max_snr_weight': 0, 'min_sep': -0.1}, logger=logger)
-        select.rejectStars(stars, logger=logger)
+        piff.FlagSelect({'max_snr_weight': 0, 'min_sep': -0.1}, logger=logger)
+    with np.testing.assert_raises(ValueError):
+        piff.FlagSelect({'max_snr_weight': 0, 'min_sep': 0}, logger=logger)
 
 
 @timer
@@ -3754,6 +3833,7 @@ def test_asdf():
 if __name__ == '__main__':
     setup()
     test_basic()
+    test_nstars_per_chip()
     test_extensions()
     test_invalid()
     test_cols()

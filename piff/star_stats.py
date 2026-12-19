@@ -137,16 +137,10 @@ class StarStats(Stats):
 
         logger.verbose("Making {0} model stars".format(len(calculate_indices)))
         calculated_stars = []
-        calculated_models = []
         calculated_noise = []
         for i, star in enumerate(stars):
             if i in calculate_indices:
-                if self.adjust_stars:
-                    # Do 2 passes, since we sometimes start pretty far from the right values.
-                    star = psf.reflux(star, logger=logger)
-                    star = psf.reflux(star, logger=logger)
                 calculated_stars.append(star)
-                calculated_models.append(psf.drawStar(star))
                 weight = star.weight.array
                 good_weight = weight[weight > 0]
                 # For asinh and symlog, the linear part of the color bar is +/- noise.
@@ -157,8 +151,31 @@ class StarStats(Stats):
                 calculated_noise.append(noise)
             else:
                 calculated_stars.append(None)
-                calculated_models.append(None)
                 calculated_noise.append(None)
+
+        calculated_models = [None] * len(stars)
+        if self.adjust_stars:
+            # Be careful about caches here. If big caches are used, we want to make sure
+            # to finish one chip before moving on to the next. This recapitulates the pattern
+            # in SingleChip.drawStarList, but adds in the reflux step.
+            groups = {}
+            for i, star in enumerate(calculated_stars):
+                if star is not None:
+                    groups.setdefault(star['chipnum'], []).append(i)
+            for indices in groups.values():
+                for i in indices:
+                    # Do 2 passes, since we sometimes start far from the right values.
+                    star = psf.reflux(calculated_stars[i], logger=logger)
+                    calculated_stars[i] = psf.reflux(star, logger=logger)
+                models = psf.drawStarList([calculated_stars[i] for i in indices])
+                for i, model in zip(indices, models):
+                    calculated_models[i] = model
+        else:
+            # Otherwise, drawStarList handles clearing the cache if necessary.
+            indices = [i for i, star in enumerate(calculated_stars) if star is not None]
+            models = psf.drawStarList([calculated_stars[i] for i in indices])
+            for i, model in zip(indices, models):
+                calculated_models[i] = model
 
         # if including the average image, put that first.
         logger.verbose("Making average star and model")

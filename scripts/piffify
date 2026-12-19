@@ -72,7 +72,7 @@ def main():
     args = parse_args()
 
     # Read the config file
-    config = piff.config.read_config(args.config_file)
+    config = piff.config.read_config(args.config_file, preserve_comments=True)
 
     # Create a logger with the given verbosity and log_file
     if args.verbose is None:

@@ -25,13 +25,13 @@ import pytest
 from piff_test_helper import get_script_name, timer, CaptureLog
 
 # Helper function for drawing an image of a number of Moffat stars
-def drawImage(xsize, ysize, wcs, x, y, e1, e2, s):
+def drawImage(xsize, ysize, wcs, x, y, e1, e2, s, beta=2.5):
     # Use GalSim to draw stars onto the images.
     nstars = len(x)
     gs_config = {
         'psf' : {
             'type' : 'Moffat',
-            'beta' : 2.5,
+            'beta' : beta,
             'ellip' : {
                 'type' : 'G1G2',
                 'g1' : e1.tolist(),
@@ -253,6 +253,7 @@ def test_wrongwcs():
 @timer
 def test_single():
     """Same as test_focal, but using the SingleCCD PSF type, which does a separate fit on each CCD.
+    Each chip has a different Moffate beta value based on the image_num.
     """
     wcs1 = galsim.TanWCS(
             galsim.AffineTransform(0.26, 0.05, -0.08, -0.24, galsim.PositionD(1024,1024)),
@@ -296,7 +297,7 @@ def test_single():
 
     data2 = np.array(list(zip(x,y,e1,e2,s)),
                      dtype=[ ('x',float), ('y',float), ('e1',float), ('e2',float), ('s',float) ])
-    im2 = drawImage(2048, 2048, wcs2, x, y, e1, e2, s)
+    im2 = drawImage(2048, 2048, wcs2, x, y, e1, e2, s, beta=3.0)
     im2.write('output/test_single_im2.fits')
     fitsio.write('output/test_single_cat2.fits', data2, clobber=True)
 
@@ -333,7 +334,7 @@ def test_single():
             'type' : 'SingleChip',
             'model' : {
                 'type' : 'Moffat',
-                'beta' : 2.5
+                'beta' : '$2.5 + 0.5 * image_num'
             },
             'interp' : {
                 'type' : 'Polynomial',
@@ -349,6 +350,7 @@ def test_single():
     assert "Building solution for chip 1" in cl.output
     assert "Building solution for chip 2" in cl.output
 
+    # Recover the simulated profiles on both chips using their respective model settings.
     for chipnum, data, wcs in [(1,data1,wcs1), (2,data2,wcs2)]:
         for k in range(nstars):
             x = data['x'][k]
@@ -387,6 +389,37 @@ def test_single():
         im = psf.draw(x, y, chipnum=chipnum)
         im_old = psf_old.draw(x, y, chipnum=chipnum)
         np.testing.assert_almost_equal(im_old.array, im.array)
+
+    # Passing a concrete PSF directly is deprecated but still works.
+    single_psf = piff.SimplePSF(piff.Moffat(beta=2.5), piff.Polynomial(order=2))
+    with pytest.warns(DeprecationWarning, match='Passing single_psf'):
+        psf_direct = piff.SingleChipPSF(single_psf)
+    objects1 = [obj for obj in objects if obj['chipnum'] == 1]
+    psf_direct.set_context({1: wcs_dict[1]}, pointing)
+    psf_direct.fit(objects1, logger=logger)
+    x = data1['x'][0]
+    y = data1['y'][0]
+    im = psf.draw(x, y, chipnum=1)
+    im_direct = psf_direct.draw(x, y, chipnum=1)
+    np.testing.assert_almost_equal(im_direct.array, im.array)
+
+    # Refit a saved PSF, preserving each chip's own Moffat beta.
+    psf_file = os.path.join('output', 'test_single_refit.piff')
+    psf.write(psf_file)
+    psf_refit = piff.read(psf_file)
+    psf_refit.set_context(wcs_dict, pointing)
+    psf_refit.fit(objects, logger=logger)
+    for chipnum, data in [(1, data1), (2, data2)]:
+        x = data['x'][0]
+        y = data['y'][0]
+        im_refit = psf_refit.draw(x, y, chipnum=chipnum)
+        im = psf.draw(x, y, chipnum=chipnum)
+        np.testing.assert_almost_equal(im_refit.array, im.array)
+
+    # Reflux should recover the flux using the PSF for the star's chip.
+    fitted = psf_refit.psf_by_chip[2].stars[0]
+    adjusted = psf_refit.reflux(fitted.withFlux(0.8 * fitted.fit.flux), logger=logger)
+    np.testing.assert_allclose(adjusted.fit.flux, fitted.fit.flux, rtol=1.e-4)
 
     # SingleChip doesn't use code paths that hit these functions, but they are officially
     # required methods for PSF classes, so just check them directly.
@@ -542,6 +575,17 @@ def test_parallel():
         psf = piff.process(config, cl.logger)
     assert "No stars left to fit.  Cannot find PSF model." in cl.output
     assert "Solutions failed for chipnums: [3]" in cl.output
+
+    # After roundtrip through a file, trying to refit cannot recover the one that raised an
+    # exception, since the original config information is no longer available.
+    failed_file = os.path.join('output', 'test_parallel_failed.piff')
+    psf.write(failed_file)
+    psf_failed = piff.read(failed_file)
+    psf_failed.set_context({3: psf_failed.wcs[3]})
+    stars3 = [star for star in psf.initial_objects if star['chipnum'] == 3]
+    with np.testing.assert_raises(RuntimeError) as err:
+        psf_failed.fit(stars3)
+    assert "No chip PSFs to fit" in str(err.exception)
 
     # Check that errors in the multiprocessing input get properly reported.
     config['input']['ra_col'] = 'invalid'

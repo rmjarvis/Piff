@@ -89,7 +89,7 @@ class Output(object):
 
         kwargs = {}
         for key in config:
-            if key not in ('type', 'stats') and not key.startswith('_'):
+            if key not in ('type', 'stats', 'copy_config') and not key.startswith('_'):
                 kwargs[key] = galsim.config.ParseValue(config, key, base, None)[0]
         if 'stats' in config:
             stats = Stats.process(config['stats'], base, logger=logger)

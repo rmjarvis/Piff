@@ -48,6 +48,14 @@ class PSF(object):
     flat_bandpass = None
     include_model_centroid = False # Not used anymore. Present for backwards compatibility
 
+    def clear_cache(self):
+        """Release cached rendering intermediates, preserving the fitted PSF solution.
+
+        Subsequent drawing rebuilds any required intermediates. The default does nothing;
+        PSFs with rendering caches and composite PSFs override this method.
+        """
+        pass
+
     @classmethod
     def process(cls, config, base=None, logger=None):
         """Process the config dict and return a PSF instance.

@@ -149,6 +149,10 @@ class SumPSF(PSF):
 
         return kwargs
 
+    def clear_cache(self):
+        for component in self.components:
+            component.clear_cache()
+
     def setup_params(self, stars, inplace=False):
         """Make sure the stars have the right shape params object
         """
