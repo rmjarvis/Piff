@@ -48,6 +48,11 @@ class PSF(object):
     flat_bandpass = None
     include_model_centroid = False # Not used anymore. Present for backwards compatibility
 
+    @property
+    def chromatic(self):
+        """Whether the PSF profile depends on wavelength."""
+        return False
+
     @classmethod
     def process(cls, config, base=None, logger=None):
         """Process the config dict and return a PSF instance.
@@ -411,6 +416,14 @@ class PSF(object):
         from .config import LoggerWrapper
         logger = LoggerWrapper(logger)
 
+        # Check that we have what we need for chromatic PSFs.
+        if self.chromatic:
+            if self.bandpass is None:
+                raise ValueError('Chromatic PSF requires a bandpass')
+            for star in stars:
+                if star.data.sed_eff is None:
+                    raise ValueError('Chromatic PSF requires each star to have an effective SED')
+
         if self.wcs is None:
             logger.error("WARNING: wcs should now be set with set_context before calling fit.")
             self.set_context(wcs, pointing, self.bandpass)
@@ -754,14 +767,26 @@ class PSF(object):
         return self._drawStar(star)
 
     def _drawStar(self, star):
-        # Derived classes may choose to override any of the above functions
-        # But they have to at least override this one and interpolateStar to implement
-        # their actual PSF model.
-        raise NotImplementedError("Derived classes must define the _drawStar function")
+        """Draw a star with interpolated parameters into a new image.
+        """
+        prof, method = self._getProfile(star)
+        image = star.image.copy()
+        self._draw_profile(prof, image, method, star.image_pos, star, self.flat_bandpass)
+        return Star(star.data.withNew(image=image), star.fit)
+
+    @staticmethod
+    def _draw_profile(prof, image, method, center, star, flat_bandpass):
+        """Draw a profile using the correct function depending on whether it is chromatic.
+        """
+        if isinstance(prof, galsim.ChromaticObject):
+            (prof * star.data.sed_eff).drawImage(flat_bandpass, image=image, method=method,
+                                                 center=center)
+        else:
+            prof.drawImage(image=image, method=method, center=center)
 
     def _getProfile(self, star):
         prof, method = self._getRawProfile(star)
-        prof = prof.shift(star.fit.center) * star.fit.flux
+        prof = prof._shift(*star.fit.center) * star.fit.flux
         return prof, method
 
     def _getRawProfile(self, star):

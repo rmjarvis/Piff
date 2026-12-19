@@ -174,13 +174,14 @@ class GSObjectModel(Model):
 
         return param_flux, param_du, param_dv, param_scale, param_g1, param_g2, var
 
-    def getProfile(self, params):
+    def getProfile(self, params, star=None):
         """Get a version of the model as a GalSim GSObject
 
         :param params:      A numpy array with either  [ size, g1, g2 ]
                             or  [ cenu, cenv, size, g1, g2 ]
                             depending on if the center of the model is being forced to (0.0, 0.0)
                             or not.
+        :param star:        Optional star. Unused by this model.
 
         :returns: a galsim.GSObject instance
         """
@@ -387,7 +388,7 @@ class GSObjectModel(Model):
         params = np.array(params)
 
         # Also need to compute chisq
-        prof = self.getProfile(params) * flux
+        prof = self.getProfile(params, star=star) * flux
         model_image = star.image.copy()
         prof = prof.shift(center)
 

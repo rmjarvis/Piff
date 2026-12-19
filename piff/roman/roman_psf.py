@@ -261,14 +261,6 @@ class RomanOpticalModel(Model):
             raise ValueError("RomanOptics requires bandpass to be set before use")
         return self.bandpass
 
-    def _get_sed_eff(self, star):
-        sed_eff = star.data.sed_eff
-        if sed_eff is None:
-            raise ValueError(
-                "RomanOptics with chromatic=True requires each star to have an effective SED"
-            )
-        return sed_eff
-
     def _get_roman_five_point_data(self, sca):
         if sca in self._roman_five_point_data:
             return self._roman_five_point_data[sca]
@@ -330,13 +322,6 @@ class RomanOpticalModel(Model):
         extra_aberrations = np.zeros(self.max_zernike + 1, dtype=float)
         extra_aberrations[4:] = params
         return extra_aberrations
-
-    def _draw_profile_to_image(self, prof, image, center, star):
-        if self.chromatic:
-            prof = prof * self._get_sed_eff(star)
-            prof.drawImage(self.flat_bandpass, image=image, method=self._method, center=center)
-        else:
-            prof.drawImage(image=image, method=self._method, center=center)
 
     def _solve_params(self, aw, bw, params):
         ata = aw.T.dot(aw)
@@ -544,13 +529,6 @@ class RomanOpticalModel(Model):
             )
         return out, sca_params, sample_sca_profiles
 
-    def draw(self, star, copy_image=True):
-        params = star.fit.get_params(self._num)
-        prof = self.getProfile(params, star=star).shift(star.fit.center) * star.fit.flux
-        image = star.image.copy() if copy_image else star.image
-        self._draw_profile_to_image(prof, image, star.image_pos, star)
-        return Star(star.data.withNew(image=image), star.fit)
-
     def getProfile(self, params=None, star=None, cache=True):
         if star is None:
             raise ValueError("Roman.getProfile requires the star argument")
@@ -567,11 +545,11 @@ class RomanOpticalModel(Model):
 
     def _draw_model_image_from_samples(self, star, sample_profiles, convert_func):
         prof = self._interpolate_samples(star, sample_profiles)
-        prof = prof.shift(star.fit.center) * star.fit.flux
+        prof = prof._shift(*star.fit.center) * star.fit.flux
         if convert_func is not None:
             prof = convert_func(prof)
         image = star.image.copy()
-        self._draw_profile_to_image(prof, image, star.image_pos, star)
+        PSF._draw_profile(prof, image, self._method, star.image_pos, star, self.flat_bandpass)
         return image.array
 
     def _get_sample_profiles(self, star, params, cache=True, sca=None):
@@ -814,14 +792,15 @@ class RomanOpticsPSF(PSF):
     def fit_center(self):
         return self.model._centered
 
+    @property
+    def chromatic(self):
+        return self.model.chromatic
+
     def interpolateStarList(self, stars, inplace=False):
         return self.interp.interpolateList(stars, inplace=inplace)
 
     def interpolateStar(self, star, inplace=False):
         return self.interp.interpolate(star, inplace=inplace)
-
-    def _drawStar(self, star):
-        return self.model.draw(star)
 
     def _getRawProfile(self, star):
         params = star.fit.get_params(self._num)

@@ -168,6 +168,7 @@ def test_roman_optics():
         chromatic_psf.drawStar(chromatic_stars[0])
         assert chromatic_stars[0].data.sed_eff is sed
 
+        # A chromatic fit requires an SED for each star.
         missing_sed_star = piff.Star.makeTarget(
             x=123.4,
             y=456.7,
@@ -175,9 +176,8 @@ def test_roman_optics():
             scale=0.11,
             properties={'sca': 5},
         ).withFlux(1.0, (0.0, 0.0))
-        missing_sed_stars, _ = chromatic_psf.initialize_params([missing_sed_star], logger=logger)
         with pytest.raises(ValueError) as err:
-            chromatic_psf.drawStar(missing_sed_stars[0])
+            chromatic_psf.fit([missing_sed_star], logger=logger)
         assert "requires each star to have an effective SED" in str(err.value)
 
         # Helper function to use as a side-effect of getPSF to record what sca argument is used.
@@ -463,7 +463,7 @@ def test_fit():
         # realistic while still providing measurable signal in this unit test.
         truth_params = np.array([0.004, -0.003, 0.005])
         prof = model.getProfile(truth_params, star=star)
-        model._draw_profile_to_image(prof * star.fit.flux, star.image, star.image_pos, star)
+        (prof * star.fit.flux).drawImage(image=star.image, center=star.image_pos, method='auto')
         fitted = model.fit(star)
         print('fit = ',fitted.fit.params)
         # 1 pass isn't great, but after 2 passes, the agreement is sub percent.
@@ -691,7 +691,7 @@ def test_fit_many():
         ]
         for star in stars:
             prof = model.getProfile(truth_params, star=star)
-            model._draw_profile_to_image(prof * star.fit.flux, star.image, star.image_pos, star)
+            (prof * star.fit.flux).drawImage(image=star.image, center=star.image_pos, method='auto')
 
         # 1 pass isn't great, but after 2 passes, the agreement is sub percent.
         # And 3 is within 0.1% agreement.
@@ -746,7 +746,7 @@ def test_fit_many_nproc():
         ]
         for star in stars:
             prof = model.getProfile(truth_params, star=star)
-            model._draw_profile_to_image(prof * star.fit.flux, star.image, star.image_pos, star)
+            (prof * star.fit.flux).drawImage(image=star.image, center=star.image_pos, method='auto')
 
         for _ in range(3):
             stars = model.fit_many(stars)
@@ -1071,7 +1071,8 @@ def test_fit_linear():
             stars = [model.initialize(star) for star in stars]
             for star in stars:
                 prof = model.getProfile(truth_params, star=star)
-                model._draw_profile_to_image(prof * star.fit.flux, star.image, star.image_pos, star)
+                (prof * star.fit.flux).drawImage(image=star.image, center=star.image_pos,
+                                                method='auto')
 
             for _ in range(4):
                 stars = model.fit_many(stars)
@@ -1195,6 +1196,7 @@ def test_fit_linear_gradient():
         np.testing.assert_allclose(fitted_params, truth_params, atol=3.e-4, rtol=0.3)
         for star in stars:
             np.testing.assert_allclose(star.fit.params, fitted_params)
+
         for star in stars:
             model_star = model.draw(star)
             np.testing.assert_allclose(
@@ -1239,7 +1241,7 @@ def test_fit_linear_nproc():
         ])
         for star in stars:
             prof = model.getProfile(truth_params, star=star)
-            model._draw_profile_to_image(prof * star.fit.flux, star.image, star.image_pos, star)
+            (prof * star.fit.flux).drawImage(image=star.image, center=star.image_pos, method='auto')
 
         for _ in range(4):
             stars = model.fit_many(stars)
@@ -1291,7 +1293,7 @@ def test_optics_convert_funcs():
         for star in stars:
             # True profile is sheared version of optical PSF.
             prof = psf.model.getProfile(truth_params, star=star).shear(g1=0.01, g2=-0.005)
-            psf.model._draw_profile_to_image(prof, star.image, star.image_pos, star)
+            prof.drawImage(image=star.image, center=star.image_pos, method='auto')
 
         for _ in range(3):
             stars, nremoved = psf.single_iteration(
@@ -1547,7 +1549,7 @@ def test_pixelgrid_sum_io():
                                     properties={'sca': 5, 'chipnum': 0, 'trust_pos': True})
         # Inject an optical PSF with a small extra component for the grid to absorb.
         profile = optics.model.getProfile(np.array([0.004, -0.003, 0.005]), star=star)
-        optics.model._draw_profile_to_image(profile, star.image, star.image_pos, star)
+        profile.drawImage(image=star.image, center=star.image_pos, method='auto')
         galsim.Gaussian(sigma=0.15, flux=0.03).drawImage(
             image=star.image, method='no_pixel', center=star.image_pos, add_to_image=True)
         psf.fit([star])

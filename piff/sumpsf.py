@@ -100,13 +100,17 @@ class SumPSF(PSF):
         return self._num_components
 
     @property
+    def chromatic(self):
+        return any(comp.chromatic for comp in self.components)
+
+    @property
     def interp_property_names(self):
         names = set()
         for c in self.components:
             names.update(c.interp_property_names)
         return names
 
-    def set_context(self, wcs, pointing, bandpass):
+    def set_context(self, wcs, pointing=None, bandpass=None):
         super().set_context(wcs, pointing, bandpass)
         if isinstance(self.components, list):
             for comp in self.components:

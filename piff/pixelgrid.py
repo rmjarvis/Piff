@@ -313,7 +313,7 @@ class PixelGrid(Model):
         logger.debug('initial params = %s',star.fit.get_params(self._num))
 
         data, weight, u, v = star.data.getDataVector()
-        prof = self.getProfile(star.fit.get_params(self._num))._shift(*star.fit.center)
+        prof = self.getProfile(star.fit.get_params(self._num), star=star)._shift(*star.fit.center)
         logger.debug('prof.flux = %s',prof.flux)
 
         # My idea for doing composite functions is that at this point in the calculation, we
@@ -541,10 +541,11 @@ class PixelGrid(Model):
 
         return Star(star.data, star.fit.withNew(chisq=chisq, dof=dof, A=A, b=b))
 
-    def getProfile(self, params):
+    def getProfile(self, params, star=None):
         """Get a version of the model as a GalSim GSObject
 
         :param params:      The fit parameters for a given star.
+        :param star:        Optional star. Unused by this model.
 
         :returns: a galsim.GSObject instance
         """

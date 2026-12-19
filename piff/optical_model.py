@@ -415,7 +415,8 @@ class Optical(Model):
         return params
 
 
-    def getProfile(self,params=None,zernike_coeff=None,r0=None,L0=None,g1=0.,g2=0.):
+    def getProfile(self, params=None, zernike_coeff=None, r0=None, L0=None, g1=0., g2=0.,
+                   star=None):
         """Get a version of the model as a GalSim GSObject
 
         :param params          An ndarray with the parameters ordered via idx_PARAM data members
@@ -424,6 +425,7 @@ class Optical(Model):
         :param L0              Atmospheric Outer scale [meters]
         :param g1              Atmospheric g1 Shear
         :param g2              Atmospheric g2 Shear
+        :param star            Optional star. Unused by this model.
 
         :returns: a galsim.GSObject instance of the combined optics, atmosphere and diffusion PSF
         """

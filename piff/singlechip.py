@@ -81,6 +81,17 @@ class SingleChipPSF(PSF):
     def interp_property_names(self):
         return self.single_psf.interp_property_names
 
+    @property
+    def chromatic(self):
+        if hasattr(self, 'psf_by_chip'):
+            psfs = [psf for psf in self.psf_by_chip.values() if psf is not None]
+        else:
+            psfs = []
+        if psfs:
+            return any(psf.chromatic for psf in psfs)
+        else:
+            return self.single_psf.chromatic
+
     @classmethod
     def parseKwargs(cls, config, base, logger):
         """Parse the psf field of a configuration dict and return the kwargs to use for

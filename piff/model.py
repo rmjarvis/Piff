@@ -44,6 +44,9 @@ class Model(object):
     # the full proposed step implied by the least-squares solution.
     nonlinear_chisq = False
 
+    # Models with wavelength-dependent profiles override chromatic.
+    chromatic = False
+
     @classmethod
     def process(cls, config, base=None, logger=None):
         """Parse the model field of the config dict.
@@ -164,6 +167,17 @@ class Model(object):
         """
         raise NotImplementedError("Derived classes must define the fit function")
 
+    def getProfile(self, params, star=None):
+        """Return the GalSim profile corresponding to the model parameters.
+
+        :param params:      The fit parameters for the model.
+        :param star:        Optional star providing position and other context needed by
+                            models that depend on stellar properties. [default: None]
+
+        :returns: a galsim.GSObject or galsim.ChromaticObject instance
+        """
+        raise NotImplementedError("Derived classes must define the getProfile function")
+
     def draw(self, star, copy_image=True):
         """Draw the model on the given image.
 
@@ -175,8 +189,11 @@ class Model(object):
 
         :returns: a new Star instance with the data field having an image of the drawn model.
         """
+        # This helper is useful across multiple Models, but it won't work for chromatic=True.
+        assert not self.chromatic
+
         params = star.fit.get_params(self._num)
-        prof = self.getProfile(params).shift(star.fit.center) * star.fit.flux
+        prof = self.getProfile(params, star=star)._shift(*star.fit.center) * star.fit.flux
         if copy_image:
             image = star.image.copy()
         else:

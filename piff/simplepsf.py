@@ -90,6 +90,10 @@ class SimplePSF(PSF):
     def interp_property_names(self):
         return self.interp.property_names
 
+    @property
+    def chromatic(self):
+        return self.model.chromatic
+
     @classmethod
     def parseKwargs(cls, config, base, logger):
         """Parse the psf field of a configuration dict and return the kwargs to use for
@@ -277,11 +281,9 @@ class SimplePSF(PSF):
         self.model.normalize(star)
         return star
 
-    def _drawStar(self, star):
-        return self.model.draw(star)
-
     def _getRawProfile(self, star):
-        return self.model.getProfile(star.fit.get_params(self._num)), self.model._method
+        prof = self.model.getProfile(star.fit.get_params(self._num), star=star)
+        return prof, self.model._method
 
     def _finish_write(self, writer, logger):
         """Finish the writing process with any class-specific steps.

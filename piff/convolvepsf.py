@@ -118,13 +118,17 @@ class ConvolvePSF(PSF):
         return self._num_components
 
     @property
+    def chromatic(self):
+        return any(comp.chromatic for comp in self.components)
+
+    @property
     def interp_property_names(self):
         names = set()
         for c in self.components:
             names.update(c.interp_property_names)
         return names
 
-    def set_context(self, wcs, pointing, bandpass):
+    def set_context(self, wcs, pointing=None, bandpass=None):
         super().set_context(wcs, pointing, bandpass)
         if isinstance(self.components, list):
             # If it's a list, then building components has been completed.
@@ -275,13 +279,6 @@ class ConvolvePSF(PSF):
             star = comp.interpolateStar(star, inplace=inplace)
             inplace = True  # For later components, it is safe to modify in place.
         return star
-
-    def _drawStar(self, star):
-        params = star.fit.get_params(self._num)
-        prof, method = self._getRawProfile(star)
-        prof = prof.shift(star.fit.center) * star.fit.flux
-        image = prof.drawImage(image=star.image.copy(), method=method, center=star.image_pos)
-        return Star(star.data.withNew(image=image), star.fit)
 
     def _getRawProfile(self, star, skip=None):
         # Get each component profile

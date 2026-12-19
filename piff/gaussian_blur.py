@@ -212,7 +212,7 @@ class GaussianBlur(Model):
             params = self.init.copy()
         return Star(star.data, star.fit.newParams(params, num=self._num))
 
-    def getProfile(self, params):
+    def getProfile(self, params, star=None):
         """Return a unit-flux FourierGaussian instance corresponding to the current model."""
         return FourierGaussian(self.constrain_params(params))
 
@@ -227,7 +227,7 @@ class GaussianBlur(Model):
 
     def residual(self, star, convert_func=None, draw_method=None):
         """Return weighted model-minus-data residuals at the current parameters."""
-        profile = self.getProfile(star.fit.get_params(self._num))
+        profile = self.getProfile(star.fit.get_params(self._num), star=star)
         model = self._draw(profile, star, convert_func, draw_method)
         return ((model-star.image.array) * np.sqrt(star.weight.array)).ravel()
 

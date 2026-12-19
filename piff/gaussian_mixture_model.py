@@ -71,7 +71,7 @@ class GaussianMixture(Model):
         params = np.concatenate([self.weights, self.sigmas, self.g1, self.g2, self.du, self.dv])
         return Star(star.data, star.fit.newParams(params, num=self._num))
 
-    def getProfile(self, params):
+    def getProfile(self, params, star=None):
         """Construct the unit-flux mixture from its parameter vector."""
         weights, sigmas, g1, g2, du, dv = np.split(params, 6)
         components = [galsim.Gaussian(sigma=s, flux=w).shear(g1=_g1, g2=_g2).shift(_du,_dv)
