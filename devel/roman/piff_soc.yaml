@@ -1,0 +1,195 @@
+# This configuration is probably a good starting point for running on SOC level 2 products.
+#
+# It reads directly from the ASDF file, using data + dumo to get the uniform weight
+# for the up-the-ramp fit.
+#
+# The settings are appropriate for the commissioning data when the JUMP_DET was not
+# really reliable because of the jitter. It may be ok to remove those settings when
+# running on data taken after mid-November, 2026.
+#
+# The model is optics * diffusion + pixelgrid. The diffusion is currently fixed, but
+# once the TransformPSF class is working, we should include that to let the diffusion
+# have an overall fitted dilation.
+#
+# Detection and star selection are currently done here using SEP + SizeMag. We plan
+# to incorporate Gaia matching and AGN rejection, but these are not here yet.
+#
+# Shape measurement uses wmom with fwhm=0.4.
+
+# The output directory is based on this version value to make it easier for me to keep track of
+# different versions of the configuration.
+# It also copies the config into the same directory for reference.
+version: 42
+
+image_base: r0109501002001002002_0002
+shape_method: wmom
+shape_weight_fwhm: 0.4  # Arcsec; one fixed circular Gaussian weight for every object.
+
+verbose: 2
+log_file: '$f"output/v{@version}/{@image_base}.log"'
+
+input:
+    type: RomanFiles
+    nimages: 18
+    dir: Roman
+    image_file_name: '$f"{@image_base}_wfi{image_num+1:02d}_f158_cal.asdf"'
+    ramp_fit: uniform
+    good_dq_bits: 16777220   # Allow JUMP_DET | UNRELIABLE_SLOPE
+    mask_dumo_spikes: true
+    sky: sep
+    #nproc: 6   # Experiment with this to see if it helps. Depends on how much memory you have.
+
+    # Use SEP to detect objects. Remove this if you use in input catalog.
+    detect:
+        type: sep
+        filter_type: conv
+        threshold: 1.5
+        min_area: 4
+
+    satur:
+        type: Eval
+        # 63K DN is the detector saturation. The images are in DN/s.
+        # 0.9 just gives a 10% margin below actual saturation.
+        str: '0.9 * 63000 / exptime'
+        fexptime:
+            type: ASDFValue
+            dir: '@input.dir'
+            file_name: '@input.image_file_name'
+            path: roman.meta.exposure.exposure_time
+
+    properties:
+        sca:
+            type: Eval
+            str: 'int(detector[3:])'
+            sdetector:
+                type: ASDFValue
+                dir: '@input.dir'
+                file_name: '@input.image_file_name'
+                path: roman.meta.instrument.detector
+
+    bandpass:
+        type: RomanBandpass
+        name: H158      # GalSim's name for Roman F158. (F158 would also work if you prefer.)
+
+    stamp_size: 25
+
+select:
+    type: SizeMag
+    impurity: 0.05      # Valley-to-peak ratio; not a calibrated contamination fraction.
+    fit_order: 1
+    initial_select:
+        type: SmallBright
+        small_fraction: 0.2
+
+    min_snr: 100
+    max_snr_weight: 200
+    size_reject: 4         # reject 4-sigma outliers in the measured size
+    min_sep: 2.0           # arcsec
+    nstars_per_chip: 200   # More than this just slows things down without imrpoving the fit much.
+
+output:
+    dir: '$f"output/v{@version}"'
+    file_name: '$f"{@image_base}.piff"'
+
+    # These were helpful for developing on a single exposure.
+    # Probably remove most of them in production. Maybe just keep SizeMag, since that's 
+    # pretty helpful for diagnosing rare failures to see what kind of star population you have.
+    stats:
+        - type: StarImages
+          file_name: '$f"{@image_base}_stars.png"'
+          nplot: 100
+        - type: SizeMag
+          file_name: '$f"{@image_base}_sizemag.png"'
+          # Default zeropoint gives instrumental magnitudes, not calibrated AB mags.
+        -
+            type: ShapeHist
+            file_name: '$f"{@image_base}_shapes.png"'
+            cut_frac: 0.002  # Default cuts off 1% from each side.
+                             # This mostly excludes some outliers we don't much care about.
+                             # There are enough stars here that we can reduce this a bit to show
+                             # more of the wings.
+
+        -
+            # This bins the residuals across the field of view.
+            type: TwoDHist
+            file_name: '$f"{@image_base}_twod.png"'
+            nbins_u: 20
+            nbins_v: 20
+        -
+            # This makes a whisker plot of both the raw PSF shape and the PSF shape residuals
+            # across the field of view.
+            type: Whisker
+            file_name: '$f"{@image_base}_whisker.png"'
+            scale: 0.02
+            resid_scale: 3
+
+psf:
+    type: SingleChip
+
+    # Optics * Diffusion + PixelGrid
+    single_type: Sum
+    components:
+        - type: Convolve
+          components:
+            - type: RomanOptics
+              filter_name: F158
+              chromatic: False
+              max_zernike: 12
+              aberration_prior_sigma: 3.e-2
+              aberration_interp: constant
+              nominal_interp: bilinear5
+              nproc: 6
+              boresight:
+                  type: RADec
+                  ra:
+                      type: Degrees
+                      theta:
+                          type: ASDFValue
+                          dir: '@input.dir'
+                          file_name: '@input.image_file_name'
+                          path: roman.meta.pointing.ra_v1
+                  dec:
+                      type: Degrees
+                      theta:
+                          type: ASDFValue
+                          dir: '@input.dir'
+                          file_name: '@input.image_file_name'
+                          path: roman.meta.pointing.dec_v1
+              telescope_PA:
+                  type: Degrees
+                  theta:
+                      type: ASDFValue
+                      dir: '@input.dir'
+                      file_name: '@input.image_file_name'
+                      path: roman.meta.pointing.pa_v3
+            - type: Simple
+              model:
+                  type: GaussianMixture
+                  weights: [0.17519, 0.53146, 0.29335]
+                  # Charge diffusion: 0.3279 native pixels * 0.11 arcsec/pixel
+                  # times the three relative sigmas. Components are circular by default.
+                  sigmas:
+                      - 0.0163104018
+                      - 0.029035545
+                      - 0.0516832701
+              interp:
+                  type: Fixed
+
+        - type: Simple
+          model:
+              type: PixelGrid
+              scale: 0.08  # Somewhat smaller than native pixel size.
+              size: 11
+          interp:
+              type: BasisPolynomial
+              order: 0
+
+    outliers:
+        - type: Chisq
+          nsigma: 10
+          max_remove: 0.1
+        - type: Centroid
+          max_offset: 0.3  # Arcsec.
+
+    max_iter: 30
+    chisq_thresh: 0.001
