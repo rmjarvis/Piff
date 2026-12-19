@@ -149,14 +149,15 @@ class SingleChipPSF(PSF):
             psf_chip.set_num(self._num)
             psf_chip.set_context({chipnum: self.wcs[chipnum]}, self.pointing, self.bandpass)
             stars_chip = [star for star in stars if star['chipnum'] == chipnum]
-            args.append((chipnum, psf_chip, stars_chip, convert_funcs, draw_method))
+            args.append((chipnum, psf_chip, stars_chip))
             chipnums.append(chipnum)
 
         if not args:
             raise RuntimeError("No chip PSFs to fit")
 
+        kwargs = dict(convert_funcs=convert_funcs, draw_method=draw_method)
         output = run_multi(single_chip_run, self.nproc, raise_except=False,
-                           args=args, logger=logger)
+                           args=args, kwargs=kwargs, logger=logger)
 
         self.psf_by_chip = dict(zip(chipnums, output))
 
