@@ -202,14 +202,11 @@ class SingleChipPSF(PSF):
             if psf is not None:
                 psf.clear_cache()
 
-    def drawStarList(self, stars, copy_image=True):
+    def drawStarList(self, stars):
         """Draw stars one chip at a time and release rendering caches after each chip.
 
         Returns model stars in the input order, including when chip IDs are interleaved.
         """
-        if copy_image is False:
-            warnings.warn('The copy_image=False option has been removed from drawStarList',
-                          DeprecationWarning)
         groups = {}
         for i, star in enumerate(stars):
             groups.setdefault(star['chipnum'], []).append((i, star))
