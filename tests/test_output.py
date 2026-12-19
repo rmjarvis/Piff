@@ -22,6 +22,7 @@ import galsim
 import fitsio
 import yaml
 import piff
+import copy
 
 from piff_test_helper import get_script_name, timer, CaptureLog
 
@@ -187,6 +188,14 @@ def test_copy_config():
         assert "# The input file includes a single Gaussian star." in config_text
     with open(source_file) as fin:
         assert config_text == fin.read()
+
+    # Check if dir is missing.
+    nodir_config = copy.copy(config)
+    del nodir_config['output']['dir']
+    nodir_config['output']['copy_config'] = copy_file
+    os.remove(copy_file)
+    piff.piffify(nodir_config)
+    assert nodir_config == piff.read_config(copy_file)
 
     # Using the piffify executable will automatically save comments, even when the
     # related parameter is changed on the command line.
