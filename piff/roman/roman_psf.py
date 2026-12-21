@@ -65,7 +65,6 @@ class RomanSCAInterp(Interp):
 
     def __init__(self, per_sca=True, logger=None):
         self.per_sca = per_sca
-        self.degenerate_points = False
         self.kwargs = {'per_sca': self.per_sca}
         self.sca_mean = {}
         self.global_mean = None

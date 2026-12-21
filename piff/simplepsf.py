@@ -97,6 +97,10 @@ class SimplePSF(PSF):
     def is_fixed(self):
         return self.interp.is_fixed
 
+    @property
+    def degenerate_points(self):
+        return self.interp.degenerate_points
+
     @classmethod
     def parseKwargs(cls, config, base, logger):
         """Parse the psf field of a configuration dict and return the kwargs to use for
@@ -170,12 +174,7 @@ class SimplePSF(PSF):
         # a basis interpolator, then we can use it.  It's kind of ugly to query this, but
         # the double dispatch makes it tricky to implement this with class heirarchy, so for
         # now we just check if we have all the required parts to use the quadratic form
-        if hasattr(self.interp, 'degenerate_points'):
-            self.quadratic_chisq = hasattr(self.model, 'chisq') and self.interp.degenerate_points
-            self.degenerate_points = self.interp.degenerate_points
-        else:
-            self.quadratic_chisq = False
-            self.degenerate_points = False
+        self.quadratic_chisq = hasattr(self.model, 'chisq') and self.degenerate_points
 
         return stars, nremoved
 

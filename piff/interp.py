@@ -45,6 +45,7 @@ class Interp(object):
     # The values in this dict will be the Interp sub-classes.
     valid_interp_types = {}
     _transformed_params = False
+    degenerate_points = False
 
     # Whether the "interpolation" just fixes the parameters to their initial values.
     # Notably, this is True for Fixed.

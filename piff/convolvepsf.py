@@ -128,6 +128,10 @@ class ConvolvePSF(PSF):
         return all(comp.is_fixed for comp in self.components)
 
     @property
+    def degenerate_points(self):
+        return any(comp.degenerate_points for comp in self.components)
+
+    @property
     def interp_property_names(self):
         names = set()
         for c in self.components:
@@ -210,9 +214,6 @@ class ConvolvePSF(PSF):
             nremoved += nremoved1
             # After the first one, set default_init to 'delta'
             default_init='delta'
-
-        # If any components are degenerate, mark the convolution as degenerate.
-        self.degenerate_points = any([comp.degenerate_points for comp in self.components])
 
         return stars, nremoved
 

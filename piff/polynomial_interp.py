@@ -65,7 +65,6 @@ class Polynomial(Interp):
             raise TypeError("Either order or orders is required")
         if order is not None and orders is not None:
             raise TypeError("Cannot provide both order and orders")
-        self.degenerate_points = False
         self.order = order
         self.orders = orders
         self._set_function(poly_type)

@@ -31,7 +31,6 @@ class Mean(Interp):
     _type_name = 'Mean'
 
     def __init__(self, logger=None):
-        self.degenerate_points = False
         self.kwargs = {}
         self.mean = None
         self.set_num(None)
