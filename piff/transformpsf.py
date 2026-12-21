@@ -64,6 +64,17 @@ class TransformPSF(PSF):
     The ``init`` field specifies the initial value to use for that operation, and ``fit``
     is a boolean specifying whether the value should be fitted or fixed at its initial value.
 
+    .. warning::
+
+        A shift here can be degenerate with the PSF centroiding, depending on where the
+        Transform is used. E.g. if the transformation applies to the whole PSF or if it
+        applies to a component in a ConvolvePSF. In this case, the data constrain only the
+        sum of these two offsets, which can lead to centroid drift even when the solution
+        is producing accurate fitted images. If you want the PSF to include a shift, and you
+        trust the input positions, use ``trust_pos: True`` in the input configuration.
+        A shift in a component of a Sum PSF would not be degenerate, so it could be fitted
+        as a shift relative to other components.
+
     :param base_psf:      A PSF whose parameters are fixed at initialization.
     :param interp:        Interpolator for the fitted transformation. [default: Fixed if all
                           transformation parameters are fixed; otherwise required]

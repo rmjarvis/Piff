@@ -1885,7 +1885,7 @@ def test_transform_pixelgrid():
     truth = kernel.dilate(dilation).rotate(rotation).shear(g1=shear[0], g2=shear[1])
     truth = truth.shift(*shift).shift(*center).withFlux(10000.0)
 
-    def check_fit(psf, stamp_size, expected, trust_pos=False):
+    def check_fit(psf, stamp_size, expected, trust_pos=False, check_params=True):
         # Fit the PSF and check that the solved params agree with the expected params.
         # Just use one star for simplicity and speed when testing.
         psf.set_context({0: wcs})
@@ -1897,9 +1897,10 @@ def test_transform_pixelgrid():
         assert not fitted.is_flagged
         if trust_pos:
             np.testing.assert_array_equal(fitted.fit.center, center)
-        else:
+        elif check_params:
             np.testing.assert_allclose(fitted.fit.center, center, atol=1.e-8)
-        np.testing.assert_allclose(fitted.fit.get_params(0), expected, atol=1.e-5)
+        if check_params:
+            np.testing.assert_allclose(fitted.fit.get_params(0), expected, atol=1.e-5)
         np.testing.assert_allclose(psf.drawStar(fitted).image.array, star.image.array,
                                    atol=1.e-5 * star.image.array.max())
 
@@ -1957,6 +1958,9 @@ def test_transform_pixelgrid():
     config['psf']['shift'] = {'fit': True}
     psf4 = piff.PSF.process(config['psf'], config)
     check_fit(psf4, 28, shift, trust_pos=True)
+
+    # The images can still be fit accurately when the shift and stellar centroid are degenerate.
+    check_fit(psf4, 28, shift, trust_pos=False, check_params=False)
 
     # Fit all four transformations simultaneously, still holding the stellar center fixed.
     config['psf']['dilation'] = {'fit': True}
