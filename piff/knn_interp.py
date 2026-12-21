@@ -140,7 +140,7 @@ class KNNInterp(Interp):
         if transform_params is not None:
             targets = [transform_params(p) for p in targets]
         targets = np.array(targets)
-        self._fit(locations, targets)
+        self._fit(locations, targets, logger=logger)
 
     def interpolate(self, star, logger=None, inplace=False, reconstruct_params=None):
         """Perform the interpolation to find the interpolated parameter vector at some position.
@@ -170,10 +170,8 @@ class KNNInterp(Interp):
 
         :returns: a list of Star instances with interpolated parameters
         """
-        from .config import LoggerWrapper
-        logger = LoggerWrapper(logger)
         locations = np.array([self.getProperties(star) for star in stars])
-        targets = self._predict(locations)
+        targets = self._predict(locations, logger=logger)
         stars_fitted = []
         for yi, star in zip(targets, stars):
             if self._transformed_params and reconstruct_params is not None:

@@ -25,6 +25,7 @@ import galsim
 from .util import run_multi, calculateSNR
 from .star import Star
 from .input import InputFiles
+from .config import LoggerWrapper
 
 class Select(object):
     """The base class for selecting which stars to use for characterizing the PSF.
@@ -248,8 +249,6 @@ class Select(object):
         :param stars:       A list of Star instances.
         :param logger:      A logger object for logging debug info. [default: None]
         """
-        from .config import LoggerWrapper
-
         if self.reserve_frac == 0:
             return
 
@@ -282,7 +281,6 @@ class Select(object):
 
         :returns: The subset of the input list that passed the rejection cuts.
         """
-        from .config import LoggerWrapper
         logger = LoggerWrapper(logger)
         logger.verbose('start rejectStars: %s',len(stars))
         if objects is None:
@@ -501,7 +499,6 @@ class FlagSelect(Select):
 
         :returns: a list of Star instances
         """
-        from .config import LoggerWrapper
         logger = LoggerWrapper(logger)
 
         if self.flag_name is None:
@@ -559,7 +556,6 @@ class PropertiesSelect(Select):
 
         Used by both PropertiesSelect and the reject_where option.
         """
-        from .config import LoggerWrapper
         logger = LoggerWrapper(logger)
         # Build appropriate locals and globals for the eval statement.
         gdict = globals().copy()
@@ -594,11 +590,10 @@ class PropertiesSelect(Select):
 
         :returns: a list of Star instances
         """
-        from .config import LoggerWrapper
         logger = LoggerWrapper(logger)
         logger.verbose("Selecting stars according to %r", self.where)
 
-        select = self.eval_where(objects, self.where)
+        select = self.eval_where(objects, self.where, logger=logger)
         logger.debug("select = %s",select)
 
         stars = [obj for use, obj in zip(select, objects) if use]

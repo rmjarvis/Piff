@@ -91,7 +91,7 @@ class DECamWavefront(KNNInterp):
         targets = np.array([data[attr] for attr in self.attr_target_wavefront]).T
         logger.debug("targets shape = %s",targets.shape)
 
-        self._fit(locations, targets)
+        self._fit(locations, targets, logger=logger)
         logger.debug("done fit")
 
         # set misalignment as [[delta_i, thetax_i, thetay_i]] with i == 0 corresponding to defocus

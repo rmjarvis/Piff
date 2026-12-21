@@ -849,6 +849,7 @@ def test_psf():
     # Can't do much with a base PSF class
     psf = piff.PSF()
     psf.set_num(None)
+    logger = piff.config.LoggerWrapper(None)
     np.testing.assert_raises(NotImplementedError, psf.parseKwargs, None, None)
     np.testing.assert_raises(NotImplementedError, psf.interpolateStar, star)
     np.testing.assert_raises(NotImplementedError, psf.interpolateStarList, [star])
@@ -856,12 +857,12 @@ def test_psf():
     np.testing.assert_raises(NotImplementedError, psf.drawStarList, [star])
     np.testing.assert_raises(NotImplementedError, psf._drawStar, star)
     np.testing.assert_raises(NotImplementedError, psf._getProfile, star)
-    np.testing.assert_raises(NotImplementedError, psf.single_iteration, [star], None, None)
+    np.testing.assert_raises(NotImplementedError, psf.single_iteration, [star], logger, None)
     with np.testing.assert_raises(NotImplementedError):
         psf.fit_center
 
     # initialize_params doesn't do anything, but works
-    stars, nremove = psf.initialize_params([star], None)
+    stars, nremove = psf.initialize_params([star], logger)
     assert stars == [star]
     assert nremove == 0
 

@@ -275,19 +275,17 @@ class GSObjectModel(Model):
 
         return np.array([flux, du, dv, scale, g1, g2])
 
-    def least_squares_fit(self, star, logger=None, draw_func=None):
+    def least_squares_fit(self, star, logger, draw_func=None):
         """Fit parameters of the given star using least-squares minimization.
 
         :param star:            A Star to fit.
-        :param logger:          A logger object for logging debug info. [default: None]
+        :param logger:          A logger object for logging debug info.
         :param draw_func:       Optional function to draw a candidate profile in a composite PSF.
                                 [default: None]
 
         :returns: (flux, dx, dy, scale, g1, g2, flag)
         """
         import warnings
-        from .config import LoggerWrapper
-        logger = LoggerWrapper(logger)
         logger.debug("Start least_squares")
         params = self._get_params(star)
 

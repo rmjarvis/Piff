@@ -2110,8 +2110,9 @@ def test_solution_io():
         star = piff.Star.makeTarget(x=20, y=20, scale=1., stamp_size=9,
                                     properties={'chipnum': 0}).withFlux(10.)
         star.image.array[3:6, 3:6] = [[.2, .4, .2], [.4, 6., .4], [.2, .4, .2]]
-        initialized, _ = psf.initialize_params([star])
-        psf.stars, _ = psf.single_iteration(initialized, None, None)
+        logger = piff.config.LoggerWrapper(None)
+        initialized, _ = psf.initialize_params([star], logger)
+        psf.stars, _ = psf.single_iteration(initialized, logger, None)
         assert psf.stars[0].fit.params.shape == (9,)
         if interp_type == 'Fixed':
             np.testing.assert_array_equal(interp.mean, initialized[0].fit.params)

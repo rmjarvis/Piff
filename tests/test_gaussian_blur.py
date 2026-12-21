@@ -324,8 +324,9 @@ def test_no_improving_step():
     # The same thing applies when using BasisPolynomial, where the line fit is done in that
     # class rather than GaussianBlur.fit.
     psf = piff.SimplePSF(model, piff.BasisPolynomial(order=0))
-    initialized, _ = psf.initialize_params([star])
-    fitted, removed = psf.single_iteration(initialized, None, [draw_func])
+    logger = piff.config.LoggerWrapper(None)
+    initialized, _ = psf.initialize_params([star], logger)
+    fitted, removed = psf.single_iteration(initialized, logger, [draw_func])
     assert removed == 0
     np.testing.assert_array_equal(fitted[0].fit.params, [0., 0., 0.])
 

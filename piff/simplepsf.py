@@ -23,7 +23,6 @@ from .model import Model
 from .interp import Interp
 from .outliers import Outliers
 from .psf import PSF
-from .config import LoggerWrapper
 
 class SimplePSF(PSF):
     """A PSF class that uses a single model and interpolator.
@@ -138,8 +137,7 @@ class SimplePSF(PSF):
 
         return kwargs
 
-    def initialize_params(self, stars, logger=None, default_init=None):
-        logger = LoggerWrapper(logger)
+    def initialize_params(self, stars, logger, default_init=None):
         nremoved = 0
 
         logger.debug("Initializing models")
@@ -178,8 +176,6 @@ class SimplePSF(PSF):
         return stars, nremoved
 
     def single_iteration(self, stars, logger, draw_funcs):
-        logger = LoggerWrapper(logger)
-
         if not self.interp.fit_parameters:
             return self.interp.interpolateList(stars), 0
 
@@ -290,8 +286,6 @@ class SimplePSF(PSF):
         :param writer:      A writer object that encapsulates the serialization format.
         :param logger:      A logger object for logging debug info.
         """
-        from .config import LoggerWrapper
-        logger = LoggerWrapper(logger)
         chisq_dict = {
             'chisq' : self.chisq,
             'last_delta_chisq' : self.last_delta_chisq,

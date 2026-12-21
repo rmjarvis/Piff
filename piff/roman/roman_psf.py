@@ -739,7 +739,7 @@ class RomanOpticsPSF(PSF):
             parsed['outliers'] = Outliers.process(outliers, base, logger=logger)
         return parsed
 
-    def initialize_params(self, stars, logger=None, default_init=None):
+    def initialize_params(self, stars, logger, default_init=None):
         nremoved = 0
 
         # Start each new fit with a fresh sample-profile cache.
@@ -806,7 +806,6 @@ class RomanOpticsPSF(PSF):
         return self.model.getProfile(params, star=star), self.model._method
 
     def _finish_write(self, writer, logger):
-        logger = LoggerWrapper(logger)
         chisq_dict = {
             'chisq': self.chisq,
             'last_delta_chisq': self.last_delta_chisq,
