@@ -1109,6 +1109,7 @@ def test_var():
         np.testing.assert_allclose(fit.params_var, var, rtol=0.3)
 
 def test_fail():
+    """Check fit failures and invalid profile parameters."""
     # Some vv noisy images that result in errors in the fit to check the error reporting.
 
     print('0')
@@ -1136,6 +1137,7 @@ def test_fail():
     star2 = piff.Star(piff.StarData(noisy_image, image.true_center, weight), None)
     print('4')
 
+    # The moment fitter fails for the noisy star, both initially and with a fitted profile.
     model1 = piff.Moffat(fastfit=True, beta=2.5)
     star2 = model1.initialize(star2)
     with np.testing.assert_raises(RuntimeError) as e:
@@ -1155,6 +1157,22 @@ def test_fail():
             psf.single_iteration(stars, logger=cl.logger, draw_funcs=None)
     assert "Failed fitting star" in cl.output
     print('5')
+
+    # When the core of a star is masked, HSM can fail to initialize the profile.
+    # However, this star is still successfully fitted, since the wings are sufficiently
+    # constraining.
+    masked_star = piff.Star.makeTarget(x=100, y=100, scale=0.3, stamp_size=33, chipnum=0)
+    truth = galsim.Gaussian(sigma=0.9, flux=10000).shear(g1=0.12, g2=-0.08)
+    truth.drawImage(image=masked_star.image, center=masked_star.image_pos)
+    x, y = np.meshgrid(np.arange(-16, 17), np.arange(-16, 17))
+    masked_star.weight.array[x**2 + y**2 <= 8**2] = 0
+    assert masked_star.hsm[-1] != 0
+    psf = piff.SimplePSF(piff.Gaussian(), piff.Mean())
+    psf.set_context({0: masked_star.image.wcs})
+    psf.fit([masked_star])
+    assert not psf.stars[0].is_flagged
+    np.testing.assert_allclose(psf.stars[0].fit.params, [0.9, 0.12, -0.08], atol=1.e-5)
+    np.testing.assert_allclose(psf.stars[0].fit.flux, 10000, rtol=1.e-5)
 
     # A noisy reference can have no adaptive-moment solution, so initialization rejects it.
     model2 = piff.GSObjectModel(galsim.InterpolatedImage(noisy_image), fastfit=True)
@@ -1197,8 +1215,15 @@ def test_fail():
     params = model._get_params(star)
     params[3] = -0.1
     resid = model._resid(params, star, draw_func=None)
-    np.testing.assert_array_equal(resid, np.ones_like(resid) * 1.e300)
+    np.testing.assert_array_equal(resid, np.full(resid.shape, np.inf))
     print('7b')
+
+    # Reject invalid profiles at render time, including parameters that could result from
+    # extrapolating the fitted PSF or extreme trial values during fitting.
+    for params in [(-0.1, 0, 0), (0, 0, 0), (np.nan, 0, 0),
+                   (0, 1.2, 0), (0, 0, -3), (0, 0.6, -0.8)]:
+        with np.testing.assert_raises(ValueError):
+            model.getProfile(params)
 
     # reflux is harder to make fail.  Rather than try something even more contrived,
     # just mock np.linalg.solve to simulate the case that AtA ends up singular.

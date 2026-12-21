@@ -43,7 +43,8 @@ class GSObjectModel(Model):
     * (flux,size):  (Note: flux and size here are numeric values.) Start with flux and size
                     scaled by the given values relative to the measurements.
 
-    All initialization methods use the measured shear and centroid offset.
+    All initialization methods use the measured shear and centroid offset when the shape
+    measurement succeeds. Otherwise, they start from the fiducial profile.
 
     Use type name "GSObject" in a config field to use this model.
 
@@ -174,6 +175,17 @@ class GSObjectModel(Model):
 
         return param_flux, param_du, param_dv, param_scale, param_g1, param_g2, var
 
+    @staticmethod
+    def _valid_params(params):
+        # Both the model and optimizer parameter vectors end with scale, g1, g2.
+        scale, g1, g2 = params[-3:]
+        return np.all(np.isfinite(params)) and scale > 0 and np.hypot(g1, g2) < 1
+
+    @classmethod
+    def _check_params(cls, params):
+        if not cls._valid_params(params):
+            raise ValueError('GSObjectModel requires positive scale and |g| < 1')
+
     def getProfile(self, params, star=None):
         """Get a version of the model as a GalSim GSObject
 
@@ -185,7 +197,7 @@ class GSObjectModel(Model):
 
         :returns: a galsim.GSObject instance
         """
-
+        self._check_params(params)
         if self._fit_flux:
             flux_scaling, *params = params
         if not self._centered:
@@ -217,16 +229,14 @@ class GSObjectModel(Model):
         flux, du, dv, scale, g1, g2 = params
 
         # Make sure the size and shear are sane.
-        g = g1 + 1j * g2
-        if scale <= 0. or np.abs(g) >= 1.:
-            # Return "infinity"
-            return np.ones_like(image.array.ravel(), dtype=np.float64) * 1.e300
+        if not self._valid_params(params):
+            return np.full(image.array.size, np.inf)
 
         # We shear/dilate/shift the profile as follows.
         #    prof = self.gsobj.dilate(scale).shear(g1=g1, g2=g2).shift(du, dv) * flux
         # However, it is a bit faster to do all these operations at once to avoid some superfluous
         # calculations that GalSim does for each of these steps when done separately.
-        jac = galsim._Shear(g).getMatrix()
+        jac = galsim._Shear(g1 + 1j * g2).getMatrix()
         jac[:,:] *= scale
         flux /= scale**2
         prof = galsim._Transform(self.gsobj, jac, offset=(du,dv), flux_ratio=flux)
@@ -417,7 +427,12 @@ class GSObjectModel(Model):
         flux, cenu, cenv, size, g1, g2, flag = star.measure_size_shape()
         if not self._raw_size > 0:
             raise RuntimeError("Error computing the size of the reference object")
-        size /= self._raw_size
+        if flag != 0:
+            # If HSM fails, then just start with the fiducial profile.
+            size = 1.0
+            g1 = g2 = cenu = cenv = 0.0
+        else:
+            size /= self._raw_size
 
         flux_scaling = None
         if init == 'zero':
