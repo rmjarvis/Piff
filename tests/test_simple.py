@@ -937,6 +937,11 @@ def test_psf():
     assert psf.nproc == 2
     assert isinstance(psf.single_psf, piff.SimplePSF)
 
+    # A SingleChip PSF inherits the fixed status of its per-chip template.
+    assert not psf.is_fixed
+    fixed = piff.SingleChipPSF(piff.SimplePSF(piff.Gaussian(), piff.Fixed()))
+    assert fixed.is_fixed
+
 @timer
 def test_load_images():
     """Test the load_images function

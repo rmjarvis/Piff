@@ -104,6 +104,10 @@ class SumPSF(PSF):
         return any(comp.chromatic for comp in self.components)
 
     @property
+    def is_fixed(self):
+        return all(comp.is_fixed for comp in self.components)
+
+    @property
     def interp_property_names(self):
         names = set()
         for c in self.components:

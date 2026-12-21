@@ -94,6 +94,17 @@ class SingleChipPSF(PSF):
         else:
             return self.single_psf.chromatic
 
+    @property
+    def is_fixed(self):
+        if hasattr(self, 'psf_by_chip'):
+            psfs = [psf for psf in self.psf_by_chip.values() if psf is not None]
+        else:
+            psfs = []
+        if psfs:
+            return all(psf.is_fixed for psf in psfs)
+        else:
+            return self.single_psf.is_fixed
+
     @classmethod
     def parseKwargs(cls, config, base, logger):
         """Parse the psf field of a configuration dict and return the kwargs to use for

@@ -49,6 +49,11 @@ class PSF(object):
     include_model_centroid = False # Not used anymore. Present for backwards compatibility
 
     @property
+    def is_fixed(self):
+        """Whether the PSF has no parameters that need to be fitted."""
+        return False
+
+    @property
     def chromatic(self):
         """Whether the PSF profile depends on wavelength."""
         return False

@@ -93,6 +93,10 @@ class SimplePSF(PSF):
     def chromatic(self):
         return self.model.chromatic
 
+    @property
+    def is_fixed(self):
+        return self.interp.is_fixed
+
     @classmethod
     def parseKwargs(cls, config, base, logger):
         """Parse the psf field of a configuration dict and return the kwargs to use for
@@ -176,7 +180,7 @@ class SimplePSF(PSF):
         return stars, nremoved
 
     def single_iteration(self, stars, logger, draw_funcs):
-        if not self.interp.fit_parameters:
+        if self.interp.is_fixed:
             return self.interp.interpolateList(stars), 0
 
         # Perform the fit or compute design matrix as appropriate using just non-reserve stars
