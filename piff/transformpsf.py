@@ -46,7 +46,7 @@ class TransformPSF(PSF):
         dilation:
             fit: true
         shear:
-            init: (0.05, -0.03)  # (g1,g2)
+            init: [0.05, -0.03]  # (g1,g2)
         interp:
             type: Mean
         base_psf:

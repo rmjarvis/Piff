@@ -1879,7 +1879,7 @@ def test_transform_pixelgrid():
     # This is a little artificial, since it's hard to initialize a PixelGrid to something
     # non-trivial for a fixed base_psf. So we use init=delta, which starts as a single
     # pixel at the center and the rest zeros. The pixel scale of the grid (0.2) is larger than
-    # the pixel scale we will use for drawing (0.11), so the profile will look like a 
+    # the pixel scale we will use for drawing (0.11), so the profile will look like a
     # parallelogram (after shear and rotation) spanning a few pixels.
     kernel = galsim.InterpolatedImage(galsim.ImageD([[1.0]], scale=scale), x_interpolant=interp)
     truth = kernel.dilate(dilation).rotate(rotation).shear(g1=shear[0], g2=shear[1])
