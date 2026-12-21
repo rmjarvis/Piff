@@ -43,3 +43,6 @@ Composite PSF types
 
     .. automethod:: piff.ConvolvePSF._finish_write
     .. automethod:: piff.ConvolvePSF._finish_read
+
+.. autoclass:: piff.TransformPSF
+    :members:

@@ -1532,6 +1532,90 @@ def test_roman_diffusion():
         np.testing.assert_allclose(restored.draw(**kwargs).array, psf.draw(**kwargs).array,
                                    atol=1.e-10)
 
+def test_chromatic_diffusion_transform():
+    """Test fitting an overall dilation to a diffusion component in a chromatic fit.
+    """
+    with fast_pupil_bin():
+        config = {
+            'type': 'Convolve',
+            'max_iter': 3,
+            'chisq_thresh': 1.e-5,
+            'components': [
+                {
+                    'type': 'RomanOptics',
+                    'chromatic': True,
+                    'max_zernike': 4,
+                },
+                {
+                    'type': 'Transform',
+                    'dilation': {'init': 0.9, 'fit': True},
+                    'interp': {'type': 'Mean'},
+                    'base_psf': {
+                        'model': {
+                            'type': 'GaussianMixture',
+                            'weights': [1.0],
+                            'sigmas': [0.04],
+                        },
+                        'interp': {'type': 'Fixed'},
+                    },
+                },
+            ],
+        }
+        psf = piff.PSF.process(config)
+
+        # The optics component is chromatic, which will make the whole PSF chromatic.
+        # This is relevant for the dilation fit, since it will need to draw chromatically,
+        # even thought it and it's base_psf are both achromatic.
+        optics, diffusion = psf.components
+        assert optics.chromatic
+        assert not diffusion.base_psf.chromatic
+        assert not diffusion.chromatic
+        assert psf.chromatic
+
+        # Check the required bandpass and effective SED before starting the fit.
+        wcs = galsim.PixelScale(0.11)
+        bandpass = galsim.roman.getBandpasses()['H158']
+        star = piff.Star.makeTarget(x=800.1, y=950.2, wcs=wcs, stamp_size=25,
+                                    sca=5, chipnum=0, trust_pos=True)
+        with np.testing.assert_raises(ValueError) as error:
+            psf.fit([star])
+        assert 'requires a bandpass' in str(error.exception)
+        psf.set_context({0: wcs}, None, bandpass)
+        with np.testing.assert_raises(ValueError) as error:
+            psf.fit([star])
+        assert 'requires each star to have an effective SED' in str(error.exception)
+
+        # Draw the profile with a simple linear-slope SED.
+        true_dilation = 0.88
+        flux = 1000
+        flat_bandpass = make_flat(bandpass)
+        wave = [bandpass.blue_limit, bandpass.red_limit]
+        sed = galsim.SED(galsim.LookupTable(wave, [1.0, 2.0]), 'nm', 'fphotons')
+        sed = sed.withFlux(1000, flat_bandpass)
+        data = piff.StarData(star.image, star.image_pos, bandpass=bandpass, sed_eff=sed,
+                             properties={'sca': 5, 'chipnum': 0, 'trust_pos': True})
+        star = piff.Star(data, star.fit)
+        optical = optics.model.getProfile(np.zeros(1), star=star)
+        expected = galsim.Convolve(optical, galsim.Gaussian(sigma=0.04 * true_dilation))
+        (expected * sed).drawImage(flat_bandpass, image=star.image, center=star.image_pos)
+
+        # Fit for the dilation of the diffusion component.
+        psf.fit([star])
+        fitted = psf.stars[0]
+        assert not fitted.is_flagged
+        print('fitted dilation = ',fitted.fit.get_params(1))
+        np.testing.assert_allclose(fitted.fit.get_params(1), [0.88], rtol=0.005)
+        result = psf.drawStar(fitted)
+        np.testing.assert_allclose(result.image.array, star.image.array,
+                                   atol=0.002 * star.image.array.max())
+
+        # Check that Sum and SingleChip also propagate the chromatic property.
+        summed = piff.SumPSF([psf])
+        assert summed.chromatic
+        single_chip = piff.SingleChipPSF(summed)
+        assert single_chip.chromatic
+
+
 def test_pixelgrid_sum_io():
     """A fitted RomanOptics + PixelGrid sum must render identically after I/O.
     """
@@ -1577,4 +1661,5 @@ if __name__ == '__main__':
     test_optics_draw_funcs()
     test_sca_interp()
     test_roman_diffusion()
+    test_chromatic_diffusion_transform()
     test_pixelgrid_sum_io()

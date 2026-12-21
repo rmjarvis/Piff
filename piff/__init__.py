@@ -118,6 +118,7 @@ from .optical_model import Optical, optical_templates
 # Composite PSFs
 from .sumpsf import SumPSF
 from .convolvepsf import ConvolvePSF
+from .transformpsf import TransformPSF
 
 # Leave these in their own namespaces
 from . import util
