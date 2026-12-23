@@ -692,6 +692,7 @@ def test_model():
     model = piff.Model()
     np.testing.assert_raises(NotImplementedError, model.initialize, None)
     np.testing.assert_raises(NotImplementedError, model.fit, None)
+    np.testing.assert_raises(NotImplementedError, model.getProfile, None)
 
     # Models without a physical constraint retain the original proposal unchanged.
     proposal = np.array([1., 2., 3.])
@@ -849,6 +850,8 @@ def test_psf():
     # Can't do much with a base PSF class
     psf = piff.PSF()
     psf.set_num(None)
+    assert not psf.is_fixed
+    assert not psf.chromatic
     logger = piff.config.LoggerWrapper(None)
     np.testing.assert_raises(NotImplementedError, psf.parseKwargs, None, None)
     np.testing.assert_raises(NotImplementedError, psf.interpolateStar, star)
@@ -939,8 +942,21 @@ def test_psf():
 
     # A SingleChip PSF inherits the fixed status of its per-chip template.
     assert not psf.is_fixed
+    assert not psf.chromatic
     fixed = piff.SingleChipPSF(piff.SimplePSF(piff.Gaussian(), piff.Fixed()))
     assert fixed.is_fixed
+
+    # Once there are per-chip solutions, use their properties, ignoring failed chips.
+    psf.psf_by_chip = {0: fixed.single_psf, 1: None}
+    assert psf.is_fixed
+    assert not psf.chromatic
+    psf.psf_by_chip[1] = psf.single_psf
+    assert not psf.is_fixed
+
+    # Sum and Convolve are fixed only when all their components are fixed.
+    for psf_type in (piff.SumPSF, piff.ConvolvePSF):
+        assert psf_type([fixed.single_psf]).is_fixed
+        assert not psf_type([fixed.single_psf, psf.single_psf]).is_fixed
 
 @timer
 def test_load_images():

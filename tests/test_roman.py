@@ -1614,6 +1614,8 @@ def test_chromatic_diffusion_transform():
         assert summed.chromatic
         single_chip = piff.SingleChipPSF(summed)
         assert single_chip.chromatic
+        single_chip.psf_by_chip = {0: summed}
+        assert single_chip.chromatic
 
 
 def test_pixelgrid_sum_io():

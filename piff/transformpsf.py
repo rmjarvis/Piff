@@ -225,8 +225,13 @@ class TransformPSF(PSF):
         # In some places, it's an error to have invalid params.
         # But during fitting, they can happen, in which case we set the resid to np.inf.
         scale, theta, g1, g2, du, dv = values
+
+        # Add a margin here so we can count on finite differences not crossing over into
+        # invalid values.
+        margin = 1.e-4
+
         return (np.all(np.isfinite([scale, theta.rad, g1, g2, du, dv]))
-                and scale > 0 and np.hypot(g1, g2) < 1)
+                and scale > margin and np.hypot(g1, g2) < 1 - margin)
 
     @classmethod
     def _check_params(cls, values):
@@ -308,9 +313,12 @@ class TransformPSF(PSF):
             bounds = image.bounds.shift(-center)
             pixel_image = galsim._Image(image.array, bounds, galsim.PixelScale(1.0))
 
-        def residual(params):
+        # Keep optimizer trials ten finite-difference steps away from the physical boundary.
+        # The derivative evaluations may use the full physical domain.
+        def residual(params, validate=True):
+            # validate=False is for when we use this for finite difference derivative estimates.
             values = self._full_params(params)
-            if not self._valid_params(values):
+            if validate and not self._valid_params(values):
                 return np.full(data.size, np.inf)
             try:
                 if draw_real:
@@ -341,25 +349,11 @@ class TransformPSF(PSF):
             step = 1.e-5 * max(1, abs(value))
             plus = params.copy()
             minus = params.copy()
-            # At the edge of the physical domain, use a feasible one-sided difference.
-            # Near the shear boundary a tangential perturbation may need a smaller step.
-            while True:
-                plus[index] = value + step
-                minus[index] = value - step
-                above = residual(plus)
-                below = residual(minus)
-                valid_above = np.all(np.isfinite(above))
-                valid_below = np.all(np.isfinite(below))
-                if valid_above and valid_below:
-                    A[:, index] = (above - below) / (2 * step)
-                elif valid_above:
-                    A[:, index] = (above - baseline) / step
-                elif valid_below:
-                    A[:, index] = (baseline - below) / step
-                else:
-                    step *= 0.5
-                    continue
-                break
+            plus[index] = value + step
+            minus[index] = value - step
+            above = residual(plus, validate=False)
+            below = residual(minus, validate=False)
+            A[:, index] = (above - below) / (2 * step)
         return A
 
     def _residual(self, star, draw_func):
@@ -384,7 +378,7 @@ class TransformPSF(PSF):
             return self._design_matrix(residual, trial, residual(trial))
 
         result = least_squares(residual, params, jac=design_matrix)
-        if not result.success:
+        if not result.success:  # pragma: no cover
             raise RuntimeError(result.message)
         # Estimate the parameter variances from the diagonal of (A.T A)^-1.
         inverse = np.linalg.pinv(result.jac)
