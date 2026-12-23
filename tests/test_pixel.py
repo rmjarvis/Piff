@@ -381,6 +381,20 @@ def test_basis_interp():
     np.testing.assert_raises(ValueError, piff.BasisPolynomial, order=[-4,-1])
     np.testing.assert_raises(ValueError, piff.BasisPolynomial, order=-2)
 
+    # Interpolators with a single key must also roundtrip through FITS.
+    star = piff.Gaussian().initialize(star.withProperties(color=0.7))
+    for key in ('u', 'color'):
+        basis = piff.BasisPolynomial(order=1, keys=[key])
+        basis.initialize([star])
+        with piff.writers.FitsWriter.open(file_name) as w:
+            basis.write(w, 'basis')
+        with piff.readers.FitsReader.open(file_name) as r:
+            restored = piff.Interp.read(r, 'basis')
+        np.testing.assert_array_equal(restored.property_names, [key])
+        np.testing.assert_array_equal(restored.basis(star), basis.basis(star))
+        np.testing.assert_array_equal(restored.interpolate(star).fit.params,
+                                      basis.interpolate(star).fit.params)
+
 
 @timer
 def test_missing():

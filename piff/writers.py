@@ -94,6 +94,7 @@ class FitsWriter:
         """
         cols = []
         dtypes = []
+        singleton_dims = {}
         for key, value in struct.items():
             # Don't add values that are None to the table.
             if value is None:
@@ -102,10 +103,21 @@ class FitsWriter:
                 value = repr(value)
             dt = make_dtype(key, value)
             value = adjust_value(value, dt)
+            # fitsio cannot write a one-element string array. Write its sole string
+            # as a scalar, then set TDIM afterward so it is read back as an array.
+            if isinstance(value, np.ndarray) and value.shape == (1,) and value.dtype.kind == 'S':
+                width = np.dtype(dt[1]).itemsize
+                singleton_dims[f'TDIM{len(dtypes)+1}'] = f'({width},1)'
+                dt = dt[:2]
+                value = value[0]
             cols.append([value])
             dtypes.append(dt)
         table = np.array(list(zip(*cols)), dtype=dtypes)
-        return self.write_table(name, table)
+        self.write_table(name, table)
+        if singleton_dims:
+            # This changes the signleton string arrays back into an array shape.
+            # E.g. ['color'] becomes (5,1) so it reads as a one element array of a 5 char string.
+            self._fits[self.get_full_name(name)].write_keys(singleton_dims)
 
     def write_table(self, name, array, metadata=None):
         """Write a table via a numpy array.
