@@ -493,6 +493,34 @@ def test_train_centered():
     np.testing.assert_allclose(dataset[5]['offset'].numpy(), offsets[5], atol=1.e-6)
     assert 'offset' not in piff.aimodels.PSFDataset(data, use_offsets=False)[5]
 
+    # A batch assembled by the dataset equals the samples taken one by one, and
+    # the batches of a DataLoader go through this path.
+    keys = list(data.keys())
+    batch = dataset.__getitems__([3, 10, 7])
+    assert batch['star'].shape == (3, 1, GRID_SIZE, GRID_SIZE)
+    assert batch['offset'].shape == (3, 2)
+    for j, i in enumerate([3, 10, 7]):
+        np.testing.assert_array_equal(batch['star'][j, 0].numpy(), data[keys[i]]['star'])
+        np.testing.assert_array_equal(batch['star_piff'][j, 0].numpy(), data[keys[i]]['starPiff'])
+        np.testing.assert_array_equal(batch['star'][j].numpy(), dataset[i]['star'].numpy())
+        np.testing.assert_allclose(batch['offset'][j].numpy(), offsets[i], atol=1.e-6)
+    loader, _ = piff.aimodels.create_dataloaders(data, batch_size=16, val_fraction=0.25,
+                                                 seed=42, shuffle=False, num_workers=0)
+    first = next(iter(loader))
+    subset = loader.dataset
+    assert first['star'].shape == (16, 1, GRID_SIZE, GRID_SIZE)
+    for j in range(16):
+        np.testing.assert_array_equal(first['star'][j].numpy(), subset[j]['star'].numpy())
+        np.testing.assert_array_equal(first['offset'][j].numpy(), subset[j]['offset'].numpy())
+    # With a transform, the samples are transformed one by one and then collated.
+    def double(sample):
+        return dict(sample, star=2.*sample['star'])
+    dataset_t = piff.aimodels.PSFDataset(data, transform=double)
+    loader_t = torch.utils.data.DataLoader(dataset_t, batch_size=4, shuffle=False,
+                                           collate_fn=piff.aimodels.training._collate)
+    np.testing.assert_array_equal(next(iter(loader_t))['star'].numpy(),
+                                  2.*dataset.__getitems__([0, 1, 2, 3])['star'].numpy())
+
     train_loader, val_loader = piff.aimodels.create_dataloaders(
         data, batch_size=16, val_fraction=0.25, seed=42, num_workers=0)
 
@@ -513,7 +541,8 @@ def test_train_centered():
         losses[centered] = np.mean(history['loss_ae_train'] + history['loss_ae_val'])
         net_flags = torch.load(checkpoint_file, map_location='cpu')
         assert net_flags['centered'] is centered
-        assert net_flags['training_config'] == {'note': 'centered=%s' % centered}
+        assert net_flags['training_config'] == {'note': 'centered=%s' % centered,
+                                                'epochs_completed': 1}
     print('loss with the shift: ', losses[True], ', without: ', losses[False])
     assert losses[True] < 1.e-3 * losses[False]
 
@@ -611,6 +640,7 @@ def test_train_config():
     assert net.centered is True
     assert net.training_config['model']['latent_dim'] == 4
     assert net.training_config['training']['epochs'] == 2
+    assert net.training_config['epochs_completed'] == 2
     assert net.training_config['input']['file_name'] == split_dir
     # Defaults that applied are recorded with the value used.
     assert net.training_config['model']['centered'] is True

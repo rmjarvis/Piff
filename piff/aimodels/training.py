@@ -48,7 +48,7 @@ import pickle
 
 import torch
 import torch.nn as nn
-from torch.utils.data import Dataset, DataLoader, random_split
+from torch.utils.data import Dataset, DataLoader, default_collate, random_split
 
 from .models import Conv2dAutoEncoder, save_checkpoint, shift_stamps
 from ..config import LoggerWrapper
@@ -67,6 +67,13 @@ class PSFDataset(Dataset):
     coordinates, so dx = xCCD - floor(xCCD + 0.5), and likewise for dy; both
     are in [-0.5, 0.5).
 
+    The records are copied once into contiguous tensors, and the dataset keeps
+    no reference to data_dict.  A batch is then one indexing operation (the
+    DataLoader calls `__getitems__` with the indices of the batch), instead of
+    one Python call and several small allocations per star, and worker
+    processes share the tensors.  For a training set of millions of stars this
+    is what sets the duration of an epoch.
+
     :param data_dict:   A dict mapping star_id -> star record (see module docstring).
     :param use_weights: Whether to include the per-pixel weight maps (inverse
                         variance of the normalized stamps) in the samples.
@@ -79,11 +86,10 @@ class PSFDataset(Dataset):
     """
     def __init__(self, data_dict, use_weights=False, use_offsets=None, transform=None):
         self.ids = list(data_dict.keys())
-        self.data = data_dict
         self.use_weights = use_weights
         self.transform = transform
-        has_positions = bool(self.ids) and all(
-            key in self.data[self.ids[0]] for key in ('xCCD', 'yCCD'))
+        first = data_dict[self.ids[0]] if self.ids else {}
+        has_positions = bool(self.ids) and all(key in first for key in ('xCCD', 'yCCD'))
         if use_offsets is None:
             use_offsets = has_positions
         self.use_offsets = use_offsets
@@ -94,30 +100,66 @@ class PSFDataset(Dataset):
                     "('xCCD', 'yCCD').  They are required to train a centered "
                     "autoencoder; use centered=False to train without them.")
         if use_weights and self.ids:
-            first = self.data[self.ids[0]]
             if first.get('weight') is None:
                 raise ValueError(
                     "use_weights=True, but the training data has no weight maps. "
                     "(Older training sets stored weight=None; re-generate them "
                     "with a current meas_extensions_piff.)")
 
+        n = len(self.ids)
+        shape = tuple(first['star'].shape) if self.ids else (0, 0)
+        self.star = torch.empty((n, 1) + shape, dtype=torch.float32)
+        self.star_piff = torch.empty((n, 1) + shape, dtype=torch.float32)
+        self.weight = torch.empty((n, 1) + shape, dtype=torch.float32) if use_weights else None
+        self.offset = torch.empty((n, 2), dtype=torch.float32) if use_offsets else None
+        for i, star_id in enumerate(self.ids):
+            entry = data_dict[star_id]
+            self.star[i, 0] = torch.from_numpy(entry['star'])
+            self.star_piff[i, 0] = torch.from_numpy(entry['starPiff'])
+            if use_weights:
+                self.weight[i, 0] = torch.from_numpy(entry['weight'])
+            if use_offsets:
+                x, y = float(entry['xCCD']), float(entry['yCCD'])
+                self.offset[i, 0] = x - math.floor(x + 0.5)
+                self.offset[i, 1] = y - math.floor(y + 0.5)
+
     def __len__(self):
         return len(self.ids)
 
-    def __getitem__(self, idx):
-        entry = self.data[self.ids[idx]]
-        star = torch.from_numpy(entry['star']).float().unsqueeze(0)            # [1, H, W]
-        star_piff = torch.from_numpy(entry['starPiff']).float().unsqueeze(0)   # [1, H, W]
-        sample = {'star': star, 'star_piff': star_piff}
+    def _get(self, idx):
+        sample = {'star': self.star[idx], 'star_piff': self.star_piff[idx]}
         if self.use_weights:
-            sample['weight'] = torch.from_numpy(entry['weight']).float().unsqueeze(0)
+            sample['weight'] = self.weight[idx]
         if self.use_offsets:
-            x, y = float(entry['xCCD']), float(entry['yCCD'])
-            sample['offset'] = torch.tensor([x - math.floor(x + 0.5), y - math.floor(y + 0.5)],
-                                            dtype=torch.float32)
+            sample['offset'] = self.offset[idx]
+        return sample
+
+    def __getitem__(self, idx):
+        sample = self._get(idx)
         if self.transform:
             sample = self.transform(sample)
         return sample
+
+    def __getitems__(self, indices):
+        """Return the samples of a batch.
+
+        Without a transform, this is the batch itself: a dict of tensors with a
+        leading batch dimension (see `_collate`).  With a transform, it is the
+        list of the transformed samples.
+        """
+        if self.transform:
+            return [self[idx] for idx in indices]
+        return self._get(torch.as_tensor(indices, dtype=torch.long))
+
+
+def _collate(batch):
+    """Collate function for DataLoaders of a `PSFDataset`: a batch that the
+    dataset already assembled (a dict) is passed through, a list of samples is
+    collated as usual.
+    """
+    if isinstance(batch, dict):
+        return batch
+    return default_collate(batch)
 
 
 def load_training_data(path, logger=None):
@@ -188,6 +230,9 @@ def create_dataloaders(data, batch_size=8192, val_fraction=0.1, shuffle=True, se
         data = load_training_data(data, logger=logger)
 
     full_ds = PSFDataset(data, use_weights=use_weights, use_offsets=use_offsets)
+    # The dataset holds its own copy of the stamps; release the dict of records
+    # (a no-op for the memory if the caller still holds it).
+    del data
     total = len(full_ds)
     n_val = int(total * val_fraction)
     n_train = total - n_val
@@ -203,10 +248,10 @@ def create_dataloaders(data, batch_size=8192, val_fraction=0.1, shuffle=True, se
     persistent = num_workers > 0
     train_loader = DataLoader(train_ds, batch_size=batch_size, shuffle=shuffle,
                               num_workers=num_workers, pin_memory=True,
-                              persistent_workers=persistent)
+                              persistent_workers=persistent, collate_fn=_collate)
     val_loader = DataLoader(val_ds, batch_size=batch_size, shuffle=False,
                             num_workers=num_workers, pin_memory=True,
-                            persistent_workers=persistent)
+                            persistent_workers=persistent, collate_fn=_collate)
     return train_loader, val_loader
 
 
@@ -347,7 +392,9 @@ def train_autoencoder(model, train_loader, val_loader, epochs=10, initial_lr=1e-
     double-count the correction.
 
     The checkpoint is written with :func:`piff.aimodels.save_checkpoint`, so it can
-    be used directly by the AIPSF model.
+    be used directly by the AIPSF model.  It is rewritten after every epoch (the
+    record of the training then holds 'epochs_completed'), so an interrupted
+    training leaves the network of its last completed epoch.
 
     :param model:                   A Conv2dAutoEncoder instance to train.
     :param train_loader:            The training DataLoader.
@@ -524,8 +571,13 @@ def train_autoencoder(model, train_loader, val_loader, epochs=10, initial_lr=1e-
                        epoch, epochs, epoch_loss / max(n_train, 1), val_loss_ae,
                        optimizer.param_groups[0]['lr'])
 
+        # The checkpoint is rewritten after every epoch, so an interrupted
+        # training leaves the network of its last completed epoch.
+        if training_config is not None:
+            training_config = dict(training_config, epochs_completed=epoch)
+        save_checkpoint(model, checkpoint_file, training_config=training_config)
+
     model.eval()
-    save_checkpoint(model, checkpoint_file, training_config=training_config)
     logger.warning("Wrote checkpoint file %s", checkpoint_file)
 
     return history
