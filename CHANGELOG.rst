@@ -27,6 +27,13 @@ New features
   pixel noise through the encoder (``latent_errors='jacobian'``), and always renders the
   decoded stamp in the pixel frame of the star, so the interpolation coordinates may be
   e.g. focal-plane coordinates in a multi-chip fit.
+- The AIPSF autoencoder is now *centered* by default (``centered: true``): the decoder
+  returns the PSF centered on the central pixel, and the training shifts it to the
+  sub-pixel position of each star (``piff.aimodels.shift_stamps``, the same Quintic
+  interpolation as the one used to draw the model), so the latent vector no longer stores
+  that position.  The flag and the training configuration are recorded in the checkpoint.
+- Added the ``background_ridge`` training option, an alternative to the zero floor of the
+  decoder to break the degeneracy between a pedestal of the PSF and the fitted background.
 - Added the ``empirical-2pcf`` optimizer to the GP interpolator (TURBO-GP): the measured
   2D 2-point correlation function is used directly as the kernel, with a fast FFT-based
   solver.  Requires treegp >= 1.5.  New GP options: ``pixel_size``, ``power_threshold``,

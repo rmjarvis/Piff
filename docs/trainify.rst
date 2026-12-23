@@ -36,6 +36,7 @@ For example::
         hidden_channels: 16
         zero_floor: true
         latent_norm: true
+        centered: true
     training:
         epochs: 40
         initial_lr: 1.e-3
@@ -47,6 +48,7 @@ For example::
         use_weights: false
         fit_background: false
         fit_background_mode: free
+        background_ridge: 0.
         device: cuda
     output:
         file_name: Conv2dAutoEncoder.pth
@@ -59,10 +61,24 @@ The training data pickle files contain a dict of star records::
                              stamp, zero for masked pixels,
                  'starPiff': numpy array (N, N), a reference PSF model prediction
                              at the star position (diagnostic baseline),
+                 'xCCD', 'yCCD': floats, the position of the star in pixel coordinates
+                             (integer values at pixel centers),
                  ... }, ... }
 
-Any extra keys in the star records (positions, visit, detector, band, etc.) are ignored
-by the training.
+Any extra keys in the star records (visit, detector, band, etc.) are ignored by the
+training.
+
+With ``centered: true`` (the default), the decoder returns the PSF centered on the central
+pixel of the stamp.  The stamps are cut on the pixel grid, so each star sits at some
+sub-pixel position (dx, dy) from the center of its central pixel, with
+``dx = xCCD - floor(xCCD + 0.5)``.  During the training, the decoded stamp is shifted by
+(dx, dy) with :func:`piff.aimodels.shift_stamps` before it is compared with the data, and
+the AIPSF model applies the same shift when it draws the PSF at the position of a star.
+The latent vector then does not have to store the position of the star in its pixel.
+With ``centered: false``, the network reproduces each stamp as it was cut: the sub-pixel
+position goes through the latent vector, and latent vectors interpolated between stars
+give a PSF broadened by the average over these positions.  The flag is stored in the
+checkpoint; checkpoints written before it existed load as ``centered=False``.
 
 By default the training loss is the pixel-level MSE between the autoencoder output
 and its input (scaled by 1e6 for convenience).  With ``use_weights: true``, the loss
@@ -99,6 +115,14 @@ otherwise-exact degeneracy between a constant pedestal in the decoded PSF and th
 trained variant; checkpoints written before the flag existed load as
 ``zero_floor=False``, reproducing their training-time behavior.
 
+The zero floor has a cost: the decoded PSF loses the level that its wings have at the
+edge of the stamp, and comes out narrower than the stars when the PSF is broad compared
+with the stamp.  The alternative is ``zero_floor: false`` with ``background_ridge`` > 0,
+which adds ``background_ridge * mean[(Npix*b)^2]`` to the weighted loss.  Among the
+degenerate solutions, the network then prefers the one with the smallest fitted
+backgrounds: the part of the pedestal that is predictable from the PSF stays in the PSF,
+and ``b`` keeps the star-to-star background errors.
+
 The ``scheduler_*`` options control the ReduceLROnPlateau scheduler used when
 ``scheduler_on_plateau`` is true.  Note that the plateau detection uses a *relative*
 improvement threshold: with the default ``scheduler_threshold: 1e-4``, epochs that
@@ -108,7 +132,9 @@ on slowly-improving runs the learning rate may never drop; increase the threshol
 
 The output checkpoint file stores the network weights along with the architecture
 hyperparameters, so it can be used directly as the ``model_file`` of an :class:`AIPSF`
-model without repeating the architecture configuration.
+model without repeating the architecture configuration.  It also stores the configuration
+of the training, available as the ``training_config`` attribute of the network returned
+by :func:`piff.aimodels.load_autoencoder`.
 
 The functionality of the trainify executable is also available from python via
 :func:`piff.aimodels.train` and related functions.
@@ -122,6 +148,8 @@ The functionality of the trainify executable is also available from python via
 .. autofunction:: piff.aimodels.load_training_data
 
 .. autofunction:: piff.aimodels.fit_amplitude_background
+
+.. autofunction:: piff.aimodels.shift_stamps
 
 .. autofunction:: piff.aimodels.save_checkpoint
 

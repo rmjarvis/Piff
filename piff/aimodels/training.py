@@ -29,6 +29,9 @@ The training data are pickle files containing a dict of star records:
                              training sets),
                  'starPiff': numpy array (N, N), a reference PSF model prediction
                              at the star position (used as a diagnostic baseline),
+                 'xCCD', 'yCCD': floats, the position of the star in pixel
+                             coordinates (integer values at pixel centers; needed
+                             to train a centered autoencoder),
                  ... }, ... }
 
 Such files are produced per (visit, detector, band) by the training-sample
@@ -40,13 +43,14 @@ This module requires PyTorch, which is an optional dependency of Piff.
 
 import os
 import glob
+import math
 import pickle
 
 import torch
 import torch.nn as nn
 from torch.utils.data import Dataset, DataLoader, random_split
 
-from .models import Conv2dAutoEncoder, save_checkpoint
+from .models import Conv2dAutoEncoder, save_checkpoint, shift_stamps
 from ..config import LoggerWrapper
 
 
@@ -54,19 +58,41 @@ class PSFDataset(Dataset):
     """A torch Dataset of PSF star stamps.
 
     Each item is a dict with keys 'star' and 'star_piff', both tensors of shape
-    (1, N, N), plus 'weight' (same shape) if use_weights is True.
+    (1, N, N), plus 'weight' (same shape) if use_weights is True, and 'offset'
+    (shape (2,)) if use_offsets is True.
+
+    The offset is the position (dx, dy) of the star relative to the center of
+    the central pixel of its stamp, in pixels.  The stamps are cut on the pixel
+    grid around the pixel nearest to the star, and pixel centers have integer
+    coordinates, so dx = xCCD - floor(xCCD + 0.5), and likewise for dy; both
+    are in [-0.5, 0.5).
 
     :param data_dict:   A dict mapping star_id -> star record (see module docstring).
     :param use_weights: Whether to include the per-pixel weight maps (inverse
                         variance of the normalized stamps) in the samples.
                         [default: False]
+    :param use_offsets: Whether to include the sub-pixel offsets of the stars
+                        in the samples (required to train a centered
+                        autoencoder).  If None, they are included when the
+                        records have the star positions.  [default: None]
     :param transform:   An optional callable to apply to each sample. [default: None]
     """
-    def __init__(self, data_dict, use_weights=False, transform=None):
+    def __init__(self, data_dict, use_weights=False, use_offsets=None, transform=None):
         self.ids = list(data_dict.keys())
         self.data = data_dict
         self.use_weights = use_weights
         self.transform = transform
+        has_positions = bool(self.ids) and all(
+            key in self.data[self.ids[0]] for key in ('xCCD', 'yCCD'))
+        if use_offsets is None:
+            use_offsets = has_positions
+        self.use_offsets = use_offsets
+        if use_offsets and self.ids:
+            if not has_positions:
+                raise ValueError(
+                    "use_offsets=True, but the training data has no star positions "
+                    "('xCCD', 'yCCD').  They are required to train a centered "
+                    "autoencoder; use centered=False to train without them.")
         if use_weights and self.ids:
             first = self.data[self.ids[0]]
             if first.get('weight') is None:
@@ -85,6 +111,10 @@ class PSFDataset(Dataset):
         sample = {'star': star, 'star_piff': star_piff}
         if self.use_weights:
             sample['weight'] = torch.from_numpy(entry['weight']).float().unsqueeze(0)
+        if self.use_offsets:
+            x, y = float(entry['xCCD']), float(entry['yCCD'])
+            sample['offset'] = torch.tensor([x - math.floor(x + 0.5), y - math.floor(y + 0.5)],
+                                            dtype=torch.float32)
         if self.transform:
             sample = self.transform(sample)
         return sample
@@ -132,7 +162,7 @@ def load_training_data(path, logger=None):
 
 
 def create_dataloaders(data, batch_size=8192, val_fraction=0.1, shuffle=True, seed=None,
-                       num_workers=4, use_weights=False, logger=None):
+                       num_workers=4, use_weights=False, use_offsets=None, logger=None):
     """Build training and validation DataLoaders from PSF training data.
 
     :param data:            A training data dict, a pickle file name, or a directory of
@@ -144,6 +174,10 @@ def create_dataloaders(data, batch_size=8192, val_fraction=0.1, shuffle=True, se
     :param num_workers:     The number of DataLoader worker processes. [default: 4]
     :param use_weights:     Whether to include the per-pixel weight maps in the batches
                             (required for the weighted chi2 loss). [default: False]
+    :param use_offsets:     Whether to include the sub-pixel offsets of the stars in the
+                            batches (required to train a centered autoencoder; see
+                            `PSFDataset`).  If None, they are included when the
+                            training data have the star positions. [default: None]
     :param logger:          A logger object for logging progress. [default: None]
 
     :returns: (train_loader, val_loader)
@@ -153,7 +187,7 @@ def create_dataloaders(data, batch_size=8192, val_fraction=0.1, shuffle=True, se
     if isinstance(data, str):
         data = load_training_data(data, logger=logger)
 
-    full_ds = PSFDataset(data, use_weights=use_weights)
+    full_ds = PSFDataset(data, use_weights=use_weights, use_offsets=use_offsets)
     total = len(full_ds)
     n_val = int(total * val_fraction)
     n_train = total - n_val
@@ -176,7 +210,7 @@ def create_dataloaders(data, batch_size=8192, val_fraction=0.1, shuffle=True, se
     return train_loader, val_loader
 
 
-def fit_amplitude_background(profile, star, weight, mode='free'):
+def fit_amplitude_background(profile, star, weight, mode='free', detach=True):
     """Solve, per star, for the amplitude and constant background in
     star ~ a * profile + b, by weighted least squares.
 
@@ -201,8 +235,11 @@ def fit_amplitude_background(profile, star, weight, mode='free'):
 
           b = sum(w*(star - S*profile)*q) / sum(w*q^2),   a = S - N*b
 
-    The profile is detached, so (a, b) are constants for a backward pass
-    (envelope theorem: exact at the (a, b) optimum).
+    By default the profile is detached, so (a, b) are constants for a backward
+    pass (envelope theorem: exact at the (a, b) optimum).  With detach=False,
+    (a, b) keep their dependence on the profile, which is needed when a term of
+    the loss depends on them explicitly (the background_ridge option of
+    `train_autoencoder`).
 
     :param profile:     Tensor of shape (B, 1, N, N), the model stamps
                         (summing to 1).
@@ -210,10 +247,12 @@ def fit_amplitude_background(profile, star, weight, mode='free'):
     :param weight:      Tensor of shape (B, 1, N, N), the per-pixel weights
                         (inverse variance; zero for masked pixels).
     :param mode:        'free' or 'normalized'. [default: 'free']
+    :param detach:      Whether to detach the profile from the graph before the
+                        solve. [default: True]
 
     :returns: (a, b), tensors of shape (B,).
     """
-    p = profile.detach()
+    p = profile.detach() if detach else profile
     dims = (1, 2, 3)
     if mode == 'free':
         S_w = weight.sum(dim=dims)
@@ -240,9 +279,11 @@ def fit_amplitude_background(profile, star, weight, mode='free'):
 def train_autoencoder(model, train_loader, val_loader, epochs=10, initial_lr=1e-3,
                       device=None, scheduler_on_plateau=False, use_weights=False,
                       fit_background=False, fit_background_mode='free',
+                      background_ridge=0.,
                       scheduler_factor=0.1, scheduler_patience=10,
                       scheduler_threshold=1e-4, scheduler_min_lr=1e-6,
-                      checkpoint_file='autoencoder.pth', logger=None):
+                      checkpoint_file='autoencoder.pth', training_config=None,
+                      logger=None):
     """Train an autoencoder on PSF stamps and save the result as a checkpoint file.
 
     By default the loss is the pixel-level MSE between the autoencoder output and
@@ -267,6 +308,25 @@ def train_autoencoder(model, train_loader, val_loader, epochs=10, initial_lr=1e-
     absorbs local background over/under-subtraction, which the strictly
     positive SpatialSoftmax output cannot represent (an over-subtracted
     background gives negative wing pixels).
+
+    The nuisance fit leaves a degeneracy: a constant pedestal can be moved
+    between the decoded stamp and b at no cost.  Two options break it.  The
+    ZeroFloor projection of the network (zero_floor=True) forces the pedestal
+    of the decoded stamp to zero, so the PSF loses the wing level that reaches
+    the edge of the stamp, and comes out narrower than the stars when the PSF
+    is broad.  Alternatively, with zero_floor=False and background_ridge > 0,
+    the term background_ridge * mean[(Npix * b)^2] is added to the loss
+    (Npix * b is the fraction of the stamp flux in the fitted background): among
+    the degenerate solutions, the network then prefers the one with the smallest
+    backgrounds, i.e. the part of the pedestal that is predictable from the PSF
+    goes to the PSF, and b keeps the star-to-star background errors.  This term
+    requires use_weights=True, and (a, b) are then not detached.
+
+    If the model is centered (``model.centered`` is True), the decoded stamp is
+    the PSF centered on the central pixel, and it is shifted to the sub-pixel
+    position of each star with :func:`piff.aimodels.shift_stamps` before the
+    nuisance fit and the loss.  The batches must then contain the offsets, i.e.
+    the DataLoaders must be built with use_offsets=True.
 
     In all cases, the same loss evaluated for the reference PSF model prediction
     ('starPiff') is also tracked as a diagnostic baseline, but does not enter
@@ -296,6 +356,10 @@ def train_autoencoder(model, train_loader, val_loader, epochs=10, initial_lr=1e-
                                     (one parameter, a = 1 - Npix*b via the stamp-sum
                                     constraint; see `fit_amplitude_background`).
                                     [default: 'free']
+    :param background_ridge:        Coefficient of the penalty on the fitted
+                                    backgrounds, background_ridge * mean[(Npix*b)^2],
+                                    added to the weighted loss.  Requires
+                                    fit_background and use_weights. [default: 0.]
     :param scheduler_factor:        ReduceLROnPlateau lr reduction factor. [default: 0.1]
     :param scheduler_patience:      ReduceLROnPlateau patience, in epochs without
                                     sufficient improvement. [default: 10]
@@ -306,18 +370,32 @@ def train_autoencoder(model, train_loader, val_loader, epochs=10, initial_lr=1e-
     :param scheduler_min_lr:        ReduceLROnPlateau lower bound on the lr.
                                     [default: 1e-6]
     :param checkpoint_file:         The output checkpoint file name. [default: 'autoencoder.pth']
+    :param training_config:         An optional dict recording how the network is
+                                    trained, stored in the checkpoint (see
+                                    `save_checkpoint`). [default: None]
     :param logger:                  A logger object for logging progress. [default: None]
 
     :returns: a dict with the per-step loss histories, with keys 'loss_ae_train',
-              'loss_ae_val', 'loss_piff_train', 'loss_piff_val'.
+              'loss_ae_val', 'loss_piff_train', 'loss_piff_val'.  The 'loss_ae'
+              histories do not include the background_ridge penalty, so they are
+              comparable between trainings.
     """
     logger = LoggerWrapper(logger)
+
+    centered = getattr(model, 'centered', False)
+    if background_ridge < 0:
+        raise ValueError("background_ridge must be >= 0; got %r" % (background_ridge,))
+    if background_ridge > 0 and not (fit_background and use_weights):
+        raise ValueError("background_ridge > 0 requires fit_background=True and "
+                         "use_weights=True")
 
     if device is None:
         device = 'cuda' if torch.cuda.is_available() else 'cpu'
     logger.warning("Training on device %s for %d epochs (use_weights=%s, "
-                   "fit_background=%s, fit_background_mode=%s)",
-                   device, epochs, use_weights, fit_background, fit_background_mode)
+                   "fit_background=%s, fit_background_mode=%s, background_ridge=%s, "
+                   "centered=%s)",
+                   device, epochs, use_weights, fit_background, fit_background_mode,
+                   background_ridge, centered)
 
     # Scale the MSE loss for numerical convenience: normalized 25x25 stamps have
     # typical pixel values of order 1e-3, so the raw MSE values are tiny.
@@ -328,31 +406,56 @@ def train_autoencoder(model, train_loader, val_loader, epochs=10, initial_lr=1e-
     optimizer = torch.optim.Adam(model.parameters(), lr=initial_lr)
     criterion = nn.MSELoss()
 
+    def decode_at_star(inputs, batch):
+        """Return the autoencoder output for the batch, moved to the sub-pixel
+        position of each star if the model is centered.
+        """
+        outputs = model(inputs)
+        if centered:
+            if 'offset' not in batch:
+                raise ValueError(
+                    "The model is centered, but the batches have no 'offset': the "
+                    "training data need the star positions ('xCCD', 'yCCD').  Use "
+                    "centered=False to train without them.")
+            offset = batch['offset'].to(device)
+            outputs = shift_stamps(outputs, offset[:, 0], offset[:, 1])
+        return outputs
+
     def with_nuisance(profile, star, w):
         """Return the per-star model a * profile + b, with (a, b) from
-        `fit_amplitude_background` at the current network weights.
+        `fit_amplitude_background` at the current network weights, and the
+        background_ridge penalty (zero if not used).
         """
         if not fit_background:
-            return profile
-        a, b = fit_amplitude_background(profile, star, w, mode=fit_background_mode)
-        return a.view(-1, 1, 1, 1) * profile + b.view(-1, 1, 1, 1)
+            return profile, 0.
+        a, b = fit_amplitude_background(profile, star, w, mode=fit_background_mode,
+                                        detach=(background_ridge == 0))
+        model_ae = a.detach().view(-1, 1, 1, 1) * profile + b.detach().view(-1, 1, 1, 1)
+        if background_ridge > 0:
+            n_pix = profile[0].numel()
+            penalty = background_ridge * ((n_pix * b)**2).mean()
+        else:
+            penalty = 0.
+        return model_ae, penalty
 
     def compute_losses(inputs, outputs, target_piff, batch):
         # Note: the nuisance fit is applied to the autoencoder output only.
         # The 'starPiff' baseline is compared as-is (PixelGrid absorbs local
         # background into its model by construction).
+        # Returns (loss_ae, penalty, loss_piff); the optimized loss is
+        # loss_ae + penalty.
         if use_weights:
             w = batch['weight'].to(device)
             n_good = (w > 0).sum(dim=(1, 2, 3)).clamp(min=1)
-            model_ae = with_nuisance(outputs, inputs, w)
+            model_ae, penalty = with_nuisance(outputs, inputs, w)
             loss_ae = ((w * (model_ae - inputs)**2).sum(dim=(1, 2, 3)) / n_good).mean()
             loss_piff = ((w * (target_piff - inputs)**2).sum(dim=(1, 2, 3)) / n_good).mean()
         else:
             ones = torch.ones_like(inputs)
-            model_ae = with_nuisance(outputs, inputs, ones)
+            model_ae, penalty = with_nuisance(outputs, inputs, ones)
             loss_ae = criterion(model_ae, inputs) * k
             loss_piff = criterion(target_piff, inputs) * k
-        return loss_ae, loss_piff
+        return loss_ae, penalty, loss_piff
 
     if scheduler_on_plateau:
         scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
@@ -377,9 +480,9 @@ def train_autoencoder(model, train_loader, val_loader, epochs=10, initial_lr=1e-
             target_piff = batch['star_piff'].to(device)
 
             optimizer.zero_grad()
-            outputs = model(inputs)
-            loss_ae, loss_piff = compute_losses(inputs, outputs, target_piff, batch)
-            loss_ae.backward()
+            outputs = decode_at_star(inputs, batch)
+            loss_ae, penalty, loss_piff = compute_losses(inputs, outputs, target_piff, batch)
+            (loss_ae + penalty).backward()
             optimizer.step()
 
             history['loss_ae_train'].append(loss_ae.item())
@@ -395,8 +498,8 @@ def train_autoencoder(model, train_loader, val_loader, epochs=10, initial_lr=1e-
                 inputs = batch['star'].to(device)
                 target_piff = batch['star_piff'].to(device)
 
-                outputs = model(inputs)
-                loss_ae, loss_piff = compute_losses(inputs, outputs, target_piff, batch)
+                outputs = decode_at_star(inputs, batch)
+                loss_ae, _, loss_piff = compute_losses(inputs, outputs, target_piff, batch)
 
                 val_loss_ae += loss_ae.item() * inputs.size(0)
                 history['loss_ae_val'].append(loss_ae.item())
@@ -411,10 +514,30 @@ def train_autoencoder(model, train_loader, val_loader, epochs=10, initial_lr=1e-
                        optimizer.param_groups[0]['lr'])
 
     model.eval()
-    save_checkpoint(model, checkpoint_file)
+    save_checkpoint(model, checkpoint_file, training_config=training_config)
     logger.warning("Wrote checkpoint file %s", checkpoint_file)
 
     return history
+
+
+def _plain_config(obj):
+    """Return a copy of a (nested) config value made of plain Python types only.
+
+    The copy is stored in the checkpoint file as a record of the training, and
+    the checkpoint must stay loadable by `torch.load` in its default safe mode,
+    which accepts dict, list, str, numbers, bool and None.  Numpy scalars are
+    converted to Python numbers; anything else is replaced by a string naming
+    its type.
+    """
+    if isinstance(obj, dict):
+        return {str(key): _plain_config(value) for key, value in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_plain_config(value) for value in obj]
+    if obj is None or isinstance(obj, (bool, int, float, str)):
+        return obj
+    if getattr(obj, 'ndim', None) == 0 and hasattr(obj, 'item'):
+        return _plain_config(obj.item())
+    return '<%s>' % type(obj).__name__
 
 
 def train(config, logger=None):
@@ -438,6 +561,11 @@ def train(config, logger=None):
                                         # projection [default: True]
             latent_norm: true           # end the encoder with an affine-free
                                         # BatchNorm over the latents [default: True]
+            centered: true              # the decoded stamp is the PSF centered on
+                                        # the central pixel; the training shifts it
+                                        # to the sub-pixel position of each star
+                                        # (needs 'xCCD', 'yCCD' in the training
+                                        # data) [default: True]
         training:
             epochs: 40                  # [default: 10]
             initial_lr: 1.e-3           # [default: 1e-3]
@@ -456,10 +584,15 @@ def train(config, logger=None):
             fit_background_mode: free   # 'free' (a, b both free) or 'normalized'
                                         # (one parameter, a = 1 - Npix*b)
                                         # [default: free]
+            background_ridge: 0.        # penalty on the fitted backgrounds, an
+                                        # alternative to zero_floor to break the
+                                        # pedestal degeneracy [default: 0.]
             device: cuda                # [default: cuda if available, else cpu]
         output:
             file_name: Conv2dAutoEncoder.pth
             history_file: history.pkl   # optional; the loss history is saved here
+
+    The config dict is stored in the checkpoint file as a record of the training.
 
     :param config:      The configuration dict that defines how to train the model.
     :param logger:      A logger object for logging progress. [default: None]
@@ -492,6 +625,7 @@ def train(config, logger=None):
                          "Only Conv2dAutoEncoder is currently supported." % model_type)
 
     use_weights = training_config.get('use_weights', False)
+    centered = model_config.get('centered', True)
 
     train_loader, val_loader = create_dataloaders(
         input_config['file_name'],
@@ -501,6 +635,7 @@ def train(config, logger=None):
         seed=input_config.get('seed', None),
         num_workers=input_config.get('num_workers', 4),
         use_weights=use_weights,
+        use_offsets=centered,
         logger=logger)
 
     model = Conv2dAutoEncoder(
@@ -508,12 +643,22 @@ def train(config, logger=None):
         latent_dim=model_config.get('latent_dim', 64),
         hidden_channels=model_config.get('hidden_channels', 16),
         zero_floor=model_config.get('zero_floor', True),
-        latent_norm=model_config.get('latent_norm', True))
+        latent_norm=model_config.get('latent_norm', True),
+        centered=centered)
     n_params = sum(p.numel() for p in model.parameters())
     logger.warning("Built Conv2dAutoEncoder with grid_size=%d, latent_dim=%d, "
-                   "hidden_channels=%d, zero_floor=%s, latent_norm=%s (%d parameters)",
+                   "hidden_channels=%d, zero_floor=%s, latent_norm=%s, centered=%s "
+                   "(%d parameters)",
                    model.grid_size, model.latent_dim, model.hidden_channels,
-                   model.zero_floor, model.latent_norm, n_params)
+                   model.zero_floor, model.latent_norm, model.centered, n_params)
+
+    # The record of the training kept in the checkpoint.  (The training data may
+    # be given as an in-memory dict instead of a file name; it is not recorded.)
+    record = {key: dict(config[key]) for key in ('input', 'model', 'training', 'output')
+              if key in config}
+    if not isinstance(record['input']['file_name'], str):
+        record['input']['file_name'] = '<in-memory data>'
+    record = _plain_config(record)
 
     history = train_autoencoder(
         model, train_loader, val_loader,
@@ -524,11 +669,13 @@ def train(config, logger=None):
         use_weights=use_weights,
         fit_background=training_config.get('fit_background', False),
         fit_background_mode=training_config.get('fit_background_mode', 'free'),
+        background_ridge=training_config.get('background_ridge', 0.),
         scheduler_factor=training_config.get('scheduler_factor', 0.1),
         scheduler_patience=training_config.get('scheduler_patience', 10),
         scheduler_threshold=training_config.get('scheduler_threshold', 1e-4),
         scheduler_min_lr=training_config.get('scheduler_min_lr', 1e-6),
         checkpoint_file=output_config['file_name'],
+        training_config=record,
         logger=logger)
 
     if 'history_file' in output_config:

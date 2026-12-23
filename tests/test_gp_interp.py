@@ -552,14 +552,20 @@ def test_yaml():
     # Check alternate config name
     config['psf']['interp']['type'] = 'GaussianProcess'
     psf1 = piff.process(config)
-    assert psf1.interp.gps[0].kernel == psf.interp.gps[0].kernel
+    # psf was read from a file, where the kernel hyperparameters are stored as
+    # theta = log(length_scale), so they match to rounding only.
+    assert type(psf1.interp.gps[0].kernel) == type(psf.interp.gps[0].kernel)
+    np.testing.assert_allclose(psf1.interp.gps[0].kernel.theta,
+                               psf.interp.gps[0].kernel.theta, rtol=1.e-12)
 
     # And deprecated name
     config['psf']['interp']['type'] = 'GPInterp'
     with CaptureLog() as cl:
         psf2 = piff.process(config, cl.logger)
     assert 'GPInterp is deprecated' in cl.output
-    assert psf2.interp.gps[0].kernel == psf.interp.gps[0].kernel
+    assert type(psf2.interp.gps[0].kernel) == type(psf.interp.gps[0].kernel)
+    np.testing.assert_allclose(psf2.interp.gps[0].kernel.theta,
+                               psf.interp.gps[0].kernel.theta, rtol=1.e-12)
 
 
 if __name__ == "__main__":

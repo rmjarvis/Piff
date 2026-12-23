@@ -95,6 +95,58 @@ class ZeroFloor(nn.Module):
         return x.view(b, c, h, w)
 
 
+def _quintic(x):
+    """The Quintic interpolation kernel of GalSim (Bernstein & Gruen 2014), a
+    piecewise fifth-order polynomial with support abs(x) < 3.
+
+    :param x:   A tensor of offsets in pixels.
+
+    :returns: a tensor of kernel values, with the same shape as x.
+    """
+    x = x.abs()
+    k1 = 1. + x*x*x * (-95. + 138.*x - 55.*x*x) / 12.
+    k2 = (x - 1.) * (x - 2.) * (-138. + 348.*x - 249.*x*x + 55.*x*x*x) / 24.
+    k3 = (x - 2.) * (x - 3.) * (x - 3.) * (-54. + 50.*x - 11.*x*x) / 24.
+    zero = torch.zeros_like(x)
+    return torch.where(x <= 1., k1, torch.where(x <= 2., k2, torch.where(x <= 3., k3, zero)))
+
+
+def shift_stamps(stamps, dx, dy):
+    """Shift a batch of stamps by a sub-pixel offset, one offset per stamp.
+
+    The stamps are resampled with the Quintic interpolant, with zeros assumed
+    outside the stamp::
+
+        shifted[y, x] = sum_{y', x'} K(y - y' - dy) K(x - x' - dx) stamp[y', x']
+
+    so a profile centered on the central pixel of the input ends up centered at
+    (dx, dy) from the central pixel of the output.  This is the same operation
+    as drawing a ``galsim.InterpolatedImage`` of the stamp (with its default
+    ``x_interpolant``, Quintic) at that offset with ``method='no_pixel'``, which
+    is how the AIPSF model renders a decoded stamp at the position of a star.
+    The training of a centered autoencoder uses this function to move the
+    decoded stamp to the position of each star before comparing with the data,
+    so training and inference apply the same operator.
+
+    The operation is differentiable with respect to the stamps.
+
+    :param stamps:  Tensor of shape (B, C, N, N).
+    :param dx:      Tensor of shape (B,), the shifts along the last axis
+                    (image x, columns) in pixels.
+    :param dy:      Tensor of shape (B,), the shifts along the second to last
+                    axis (image y, rows) in pixels.
+
+    :returns: the shifted stamps, a tensor of shape (B, C, N, N).
+    """
+    ny, nx = stamps.shape[-2:]
+    ix = torch.arange(nx, dtype=stamps.dtype, device=stamps.device)
+    iy = torch.arange(ny, dtype=stamps.dtype, device=stamps.device)
+    # Interpolation matrices, shape (B, N_out, N_in): W[b, i, j] = K(i - j - d_b)
+    wx = _quintic(ix.view(1, -1, 1) - ix.view(1, 1, -1) - dx.to(stamps.dtype).view(-1, 1, 1))
+    wy = _quintic(iy.view(1, -1, 1) - iy.view(1, 1, -1) - dy.to(stamps.dtype).view(-1, 1, 1))
+    return torch.einsum('bij,bcjk,blk->bcil', wy, stamps, wx)
+
+
 class Conv2dAutoEncoder(nn.Module):
     """A convolutional autoencoder for PSF stamps.
 
@@ -128,9 +180,23 @@ class Conv2dAutoEncoder(nn.Module):
                             well-conditioned.  The decoder's first Linear can
                             absorb any affine transform, so this costs no
                             capacity.  [default: True]
+    :param centered:        The convention for the position of the PSF in the
+                            decoded stamp.  This adds no layer; it is a flag
+                            that the training follows and that is recorded in
+                            the checkpoint.  If True, the decoded stamp is the
+                            PSF centered on the central pixel: the training
+                            shifts it by the known sub-pixel position of each
+                            star (see `shift_stamps`) before comparing with the
+                            data, so the latent vector does not have to store
+                            that position.  If False, the network reproduces
+                            each stamp as it was cut, and the sub-pixel
+                            position of the star goes through the latent
+                            vector; interpolating such latents between stars
+                            averages over positions and broadens the PSF.
+                            [default: True]
     """
     def __init__(self, grid_size=25, latent_dim=3, hidden_channels=32,
-                 zero_floor=True, latent_norm=True):
+                 zero_floor=True, latent_norm=True, centered=True):
         super().__init__()
 
         if grid_size % 2 != 1 or grid_size < 5:
@@ -142,6 +208,7 @@ class Conv2dAutoEncoder(nn.Module):
         self.hidden_channels = hidden_channels
         self.zero_floor = zero_floor
         self.latent_norm = latent_norm
+        self.centered = centered
 
         # Spatial sizes after the two stride-2 downsampling stages:
         #   down1: Conv2d(k=3, s=2, p=0):  n -> (n-1)/2      (n odd)
@@ -243,26 +310,35 @@ class Conv2dAutoEncoder(nn.Module):
         return self.decoder(z)
 
 
-def save_checkpoint(model, file_name):
+def save_checkpoint(model, file_name, training_config=None):
     """Save a trained autoencoder to a checkpoint file.
 
     The checkpoint stores the network weights along with the hyperparameters
     needed to reconstruct the architecture, so `load_autoencoder` (and hence
     the AIPSF model) can rebuild the network without any external information.
 
-    :param model:       A Conv2dAutoEncoder instance.
-    :param file_name:   The file name to write the checkpoint to (conventionally .pth).
+    :param model:           A Conv2dAutoEncoder instance.
+    :param file_name:       The file name to write the checkpoint to (conventionally .pth).
+    :param training_config: An optional dict describing how the network was trained
+                            (e.g. the config dict given to `piff.aimodels.train`),
+                            stored in the checkpoint as a record.  It should only
+                            contain plain Python types (dict, list, str, numbers,
+                            bool, None).  [default: None]
     """
-    torch.save({
+    checkpoint = {
         'model_state_dict': model.state_dict(),
         'grid_size': model.grid_size,
         'latent_dim': model.latent_dim,
         'hidden_channels': model.hidden_channels,
         'zero_floor': model.zero_floor,
         'latent_norm': model.latent_norm,
+        'centered': model.centered,
         'model_type': 'Conv2dAutoEncoder',
         'piff_version': __version__,
-    }, file_name)
+    }
+    if training_config is not None:
+        checkpoint['training_config'] = training_config
+    torch.save(checkpoint, file_name)
 
 
 def load_autoencoder(file_name, device='cpu', logger=None):
@@ -270,6 +346,9 @@ def load_autoencoder(file_name, device='cpu', logger=None):
 
     The architecture hyperparameters (grid_size, latent_dim, hidden_channels) are
     read from the checkpoint, so no architecture information needs to be supplied.
+    If the checkpoint holds a record of the training configuration, it is
+    available as the ``training_config`` attribute of the returned network
+    (None otherwise).
 
     :param file_name:   The checkpoint file name (.pth).
     :param device:      The torch device to put the network on ('cpu' or 'cuda').
@@ -304,19 +383,24 @@ def load_autoencoder(file_name, device='cpu', logger=None):
     # architecture exactly.
     zero_floor = checkpoint.get('zero_floor', False)
     latent_norm = checkpoint.get('latent_norm', False)
+    # Likewise, checkpoints without the 'centered' key were trained to
+    # reproduce the stamps as cut (sub-pixel star position in the latents).
+    centered = checkpoint.get('centered', False)
 
     net = Conv2dAutoEncoder(grid_size=checkpoint['grid_size'],
                             latent_dim=checkpoint['latent_dim'],
                             hidden_channels=checkpoint['hidden_channels'],
                             zero_floor=zero_floor,
-                            latent_norm=latent_norm)
+                            latent_norm=latent_norm,
+                            centered=centered)
     net.load_state_dict(checkpoint['model_state_dict'])
+    net.training_config = checkpoint.get('training_config', None)
     net.to(device)
     net.eval()
 
     if logger:
         logger.debug("Loaded Conv2dAutoEncoder from %s: grid_size=%d, latent_dim=%d, "
-                     "hidden_channels=%d, zero_floor=%s, latent_norm=%s", file_name,
-                     net.grid_size, net.latent_dim, net.hidden_channels,
-                     net.zero_floor, net.latent_norm)
+                     "hidden_channels=%d, zero_floor=%s, latent_norm=%s, centered=%s",
+                     file_name, net.grid_size, net.latent_dim, net.hidden_channels,
+                     net.zero_floor, net.latent_norm, net.centered)
     return net

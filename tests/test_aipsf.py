@@ -100,6 +100,9 @@ def test_checkpoint_roundtrip():
     np.testing.assert_allclose(np.min(image1), 0., atol=1.e-12)
     assert net2.zero_floor is True
     assert net2.latent_norm is True
+    # The network is centered by default, and no training record was given.
+    assert net2.centered is True
+    assert net2.training_config is None
 
     # The zero_floor=False / latent_norm=False variant (the pre-flag
     # architecture): strictly positive floor (softmax only).
@@ -113,6 +116,7 @@ def test_checkpoint_roundtrip():
     net4 = piff.aimodels.load_autoencoder(file_name2)
     assert net4.zero_floor is False
     assert net4.latent_norm is False
+    assert net4.centered is True
     with torch.no_grad():
         image3 = net4.decoder(z).numpy()
     assert np.min(image3) > 0.
@@ -123,11 +127,26 @@ def test_checkpoint_roundtrip():
     legacy = torch.load(file_name2, map_location='cpu')
     del legacy['zero_floor']
     del legacy['latent_norm']
+    del legacy['centered']
     file_name3 = os.path.join('output', 'test_aipsf_ckpt_legacy.pth')
     torch.save(legacy, file_name3)
     net5 = piff.aimodels.load_autoencoder(file_name3)
     assert net5.zero_floor is False
     assert net5.latent_norm is False
+    # Likewise, a checkpoint without the 'centered' key was trained to
+    # reproduce the stamps as cut.
+    assert net5.centered is False
+
+    # The centered flag and a record of the training configuration round trip.
+    file_name4 = os.path.join('output', 'test_aipsf_ckpt_uncentered.pth')
+    net6 = piff.aimodels.Conv2dAutoEncoder(grid_size=GRID_SIZE, latent_dim=latent_dim,
+                                           hidden_channels=hidden_channels, centered=False)
+    training_config = {'training': {'epochs': 3, 'use_weights': True, 'device': None},
+                       'input': {'file_name': 'stars.pkl'}}
+    piff.aimodels.save_checkpoint(net6, file_name4, training_config=training_config)
+    net7 = piff.aimodels.load_autoencoder(file_name4)
+    assert net7.centered is False
+    assert net7.training_config == training_config
 
 
 @requires_torch
@@ -392,7 +411,11 @@ def test_latent_errors():
     np.testing.assert_allclose(star_fit2.fit.params_var, var, rtol=1.e-6)
 
     # Compare with a Monte-Carlo estimate: encode many noise realizations of the same
-    # (noiseless) star and take the sample variance of the latents.
+    # (noiseless) star and take the sample variance of the latents.  The propagation is
+    # to first order, so the comparison uses a noise small compared with the star
+    # (1% of its peak value); at the noise level used above (about 70% of the peak)
+    # the encoder is not linear over the noise and the two estimates differ.
+    noise = 0.01
     clean = make_gaussian_star(du=du, noise=0.)
     weight_mc = galsim.Image(np.full(clean.image.array.shape, 1./noise**2),
                              wcs=clean.data.weight.wcs, bounds=clean.image.bounds, copy=True)
@@ -410,13 +433,12 @@ def test_latent_errors():
     jac_var = mod.initialize(clean).fit.params_var
     print('MC variance = ', mc_var)
     print('Jacobian variance = ', jac_var)
-    # The network is mildly non-linear and the MC has 400 realizations, so only ask
-    # for rough agreement.
-    np.testing.assert_allclose(jac_var, mc_var, rtol=0.5)
+    # The MC has 400 realizations (7% on a variance), so only ask for rough agreement.
+    np.testing.assert_allclose(jac_var, mc_var, rtol=0.3)
 
     # latent_errors='none' leaves params_var unset, and the option round trips.
     mod_none = piff.AIPSF(scale=du, model_file=file_name, latent_errors='none')
-    star_none = mod_none.initialize(make_gaussian_star(du=du, noise=noise, rng=rng))
+    star_none = mod_none.initialize(make_gaussian_star(du=du, noise=0.5, rng=rng))
     assert star_none.fit.params_var is None
     star_none = mod_none.fit(star_none, draw_method='no_pixel')
     assert star_none.fit.params_var is None

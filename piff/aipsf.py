@@ -59,6 +59,16 @@ class AIPSF(Model):
       is not a simple pixel scale, provide an ``image`` with a
       ``galsim.PixelScale`` WCS, otherwise GalSim would resample the decoded
       stamp through that WCS.
+    * The decoded stamp is drawn centered at the position of the star, with the
+      Quintic interpolant.  This is the right operation for a *centered* network
+      (``Conv2dAutoEncoder(centered=True)``, the flag is read from the
+      checkpoint), whose decoder returns the PSF centered on the central pixel
+      and whose training applies the same shift
+      (:func:`piff.aimodels.shift_stamps`).  A network trained with
+      ``centered=False`` returns each stamp as it was cut, so its latent vector
+      also carries the sub-pixel position of the star: the model of a star drawn
+      from its own latent vector is then displaced by that position, and latent
+      vectors interpolated between stars give a broadened PSF.
     * The latent parameters can be interpolated by any interpolator that works
       on ``star.fit.params`` directly (e.g. Polynomial, KNearestNeighbors,
       GaussianProcess, Mean).  Basis-type interpolators (e.g. BasisPolynomial)
@@ -142,6 +152,9 @@ class AIPSF(Model):
 
         self.grid_size = self.net.grid_size
         self.latent_dim = self.net.latent_dim
+        # Whether the decoder returns the PSF centered on the central pixel (see the
+        # class notes).
+        self.centered = self.net.centered
         self.set_num(None)
 
     def __setstate__(self, state):
@@ -154,6 +167,8 @@ class AIPSF(Model):
         self.__dict__.update(state)
         # Objects pickled before the latent_errors option existed.
         self.__dict__.setdefault('latent_errors', 'none')
+        # Objects pickled before the centered flag existed.
+        self.__dict__.setdefault('centered', False)
 
     def _check_stamp(self, star):
         """Check that the star stamp is usable by the network and return it with its flux.
@@ -433,7 +448,10 @@ class AIPSF(Model):
 
         gs_image = galsim.Image(output_image, scale=self.scale)
 
-        # The output of the decoder is normalized (SpatialSoftmax + ZeroFloor),
-        # so it has zero floor and flux=1.
-        prof = galsim.InterpolatedImage(gs_image, normalization='flux', flux=1.0)
+        # The output of the decoder is normalized (SpatialSoftmax, and ZeroFloor if
+        # used), so it has flux=1.  The interpolant is the one of
+        # piff.aimodels.shift_stamps, which the training of a centered network uses
+        # to move the decoded stamp to the star position.
+        prof = galsim.InterpolatedImage(gs_image, x_interpolant=galsim.Quintic(),
+                                        normalization='flux', flux=1.0)
         return prof

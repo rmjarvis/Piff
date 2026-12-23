@@ -34,7 +34,7 @@ GRID_SIZE = 25
 
 
 def make_training_dict(nstars=100, noise=0.03, seed=1234, with_weights=True,
-                       pedestal=0.):
+                       pedestal=0., max_offset=0., sigma=None, with_positions=True):
     """Make a synthetic training data dict of noisy Gaussian stamps.
 
     Follows the schema of the training pickles: each record has a 'star' stamp
@@ -46,14 +46,21 @@ def make_training_dict(nstars=100, noise=0.03, seed=1234, with_weights=True,
     pixel is added to the stamps and they are deliberately NOT renormalized:
     this emulates a local background mis-subtraction (the failure mode the
     fit_background training option absorbs).
+
+    The stars are drawn at (dx, dy) from the center of the central pixel, with
+    dx, dy uniform in [-max_offset, max_offset] pixels, and the records hold the
+    corresponding positions 'xCCD', 'yCCD' (unless with_positions is False).
+    If sigma is given, all the stars have this size (in arcsec) instead of
+    random sizes.
     """
     np_rng = np.random.RandomState(seed)
     data = {}
     for i in range(nstars):
-        sigma = 1.0 + 0.5*np_rng.rand()
+        star_sigma = 1.0 + 0.5*np_rng.rand() if sigma is None else sigma
+        dx, dy = max_offset*(2.*np_rng.rand(2) - 1.) if max_offset > 0. else (0., 0.)
         image = galsim.Image(GRID_SIZE, GRID_SIZE, scale=0.26)
-        galsim.Gaussian(sigma=sigma, flux=1.).drawImage(image, method='no_pixel',
-                                                        use_true_center=False)
+        galsim.Gaussian(sigma=star_sigma, flux=1.).drawImage(image, method='no_pixel',
+                                                             offset=(dx, dy))
         clean = image.array.copy()
         clean /= np.sum(clean)
         noise_sigma = noise*np.std(clean)
@@ -71,6 +78,10 @@ def make_training_dict(nstars=100, noise=0.03, seed=1234, with_weights=True,
             'weight': weight,
             'starPiff': clean.astype(np.float32),
         }
+        if with_positions:
+            # Pixel centers have integer coordinates.
+            data['12345_%d_r_%d' % (i % 3, i)]['xCCD'] = 1000 + 7*i + dx
+            data['12345_%d_r_%d' % (i % 3, i)]['yCCD'] = 2000 + 3*i + dy
     return data
 
 
@@ -318,6 +329,226 @@ def test_fit_background():
     print('raw piff-baseline loss on pedestal data: ', loss_piff)
     assert loss_piff > 3.
 
+    # --- The background_ridge penalty. ---
+    # With detach=False, (a, b) keep their dependence on the profile.
+    profile_g = profile.clone().requires_grad_(True)
+    a, b = piff.aimodels.fit_amplitude_background(profile_g, star_c, weight_c,
+                                                  mode='normalized', detach=False)
+    assert b.requires_grad
+    a, b = piff.aimodels.fit_amplitude_background(profile_g, star_c, weight_c,
+                                                  mode='normalized')
+    assert not b.requires_grad
+
+    # A model that returns the true profile plus a pedestal fits the data
+    # exactly whatever the pedestal (the nuisance fit compensates), so the chi2
+    # loss is blind to it; the penalty is not, and its gradient lowers the
+    # pedestal.
+    data_c = make_training_dict(nstars=16, noise=1.e-4, sigma=0.5)
+    train_loader, val_loader = piff.aimodels.create_dataloaders(
+        data_c, batch_size=16, val_fraction=0.25, seed=42, num_workers=0, use_weights=True)
+    truth = torch.from_numpy(data_c['12345_0_r_0']['starPiff']).float()
+
+    def pedestal_after_one_step(ridge):
+        model = FixedProfileModel(truth, centered=True, pedestal=1.e-4)
+        history = piff.aimodels.train_autoencoder(
+            model, train_loader, val_loader, epochs=1, initial_lr=1.e-6, device='cpu',
+            use_weights=True, fit_background=True, fit_background_mode='free',
+            background_ridge=ridge,
+            checkpoint_file=os.path.join('output', 'test_aipsf_ridge.pth'))
+        return model.pedestal.item(), history
+
+    pedestal0, history0 = pedestal_after_one_step(0.)
+    pedestal1, history1 = pedestal_after_one_step(100.)
+    print('pedestal after one step: ridge=0 -> %r, ridge=100 -> %r' % (pedestal0, pedestal1))
+    assert pedestal1 < 1.e-4
+    assert pedestal1 < pedestal0
+    # The recorded loss is the chi2 only, without the penalty.
+    np.testing.assert_allclose(history1['loss_ae_train'][0], history0['loss_ae_train'][0],
+                               rtol=1.e-3)
+
+    # The penalty needs the weighted loss and the nuisance fit.
+    model = FixedProfileModel(truth, centered=True)
+    with np.testing.assert_raises(ValueError):
+        piff.aimodels.train_autoencoder(model, train_loader, val_loader, epochs=1,
+                                        device='cpu', use_weights=True, background_ridge=1.)
+    with np.testing.assert_raises(ValueError):
+        piff.aimodels.train_autoencoder(model, train_loader, val_loader, epochs=1,
+                                        device='cpu', use_weights=True, fit_background=True,
+                                        background_ridge=-1.)
+
+
+if torch is not None:
+    class FixedProfileModel(torch.nn.Module):
+        """A stand-in for the autoencoder that returns the same stamp for every
+        input: a fixed profile, plus a constant pedestal, renormalized to the
+        sum of the profile.  The pedestal is its only parameter.  It has the
+        attributes that the training and save_checkpoint read.
+        """
+        def __init__(self, profile, centered, pedestal=0.):
+            super().__init__()
+            self.register_buffer('profile', profile.clone())
+            self.pedestal = torch.nn.Parameter(torch.tensor(float(pedestal)))
+            self.grid_size = profile.shape[-1]
+            self.latent_dim = 1
+            self.hidden_channels = 1
+            self.zero_floor = False
+            self.latent_norm = False
+            self.centered = centered
+
+        def forward(self, x):
+            n_pix = self.profile.numel()
+            stamp = (self.profile + self.pedestal) / (1. + n_pix * self.pedestal)
+            stamp = stamp * self.profile.sum()
+            return stamp.expand(x.shape[0], 1, *self.profile.shape)
+
+
+@requires_torch
+@timer
+def test_shift_stamps():
+    """Test the sub-pixel shift used to train a centered autoencoder.
+
+    It must be the operation GalSim applies when the AIPSF model draws a decoded
+    stamp at the position of a star: an InterpolatedImage with the Quintic
+    interpolant, drawn with method='no_pixel'.
+    """
+    # The kernel is the Quintic interpolant of GalSim.
+    from piff.aimodels.models import _quintic
+    x = np.linspace(-3.5, 3.5, 701)
+    np.testing.assert_allclose(_quintic(torch.from_numpy(x)).numpy(),
+                               galsim.Quintic().xval(x), rtol=0, atol=1.e-12)
+
+    # Two blobs, so that neither the two axes nor the two signs can be mixed up.
+    rng = np.random.RandomState(1234)
+    n = GRID_SIZE
+    yy, xx = np.mgrid[:n, :n] - n//2
+    stamps = np.array([np.exp(-0.5*((xx - x0)**2 + (yy - y0)**2)/s**2)
+                       + 0.3*np.exp(-0.5*((xx + 3.)**2 + (yy - 2.)**2)/1.5**2)
+                       for x0, y0, s in [(0., 0., 1.9), (0.3, -0.2, 2.5), (-0.4, 0.1, 3.2)]])
+    dx = np.array([0.31, -0.5, 0.123])
+    dy = np.array([-0.47, 0.2, 0.499])
+
+    shifted = piff.aimodels.shift_stamps(torch.from_numpy(stamps).unsqueeze(1),
+                                         torch.from_numpy(dx), torch.from_numpy(dy))
+    assert shifted.shape == (3, 1, n, n)
+    shifted = shifted.squeeze(1).numpy()
+
+    for i in range(3):
+        prof = galsim.InterpolatedImage(galsim.Image(stamps[i].copy(), scale=1.),
+                                        x_interpolant=galsim.Quintic(),
+                                        normalization='flux', flux=stamps[i].sum())
+        image = galsim.Image(n, n, scale=1.)
+        prof.drawImage(image, method='no_pixel', offset=(dx[i], dy[i]))
+        print('shift ', i, ': max abs difference with GalSim = ',
+              np.max(np.abs(shifted[i] - image.array)))
+        np.testing.assert_allclose(shifted[i], image.array, rtol=0, atol=1.e-6)
+        # And the centroid moves by (dx, dy): x is the last axis, y the first.
+        for arr, d in [(xx, dx[i]), (yy, dy[i])]:
+            before = np.sum(arr*stamps[i])/np.sum(stamps[i])
+            after = np.sum(arr*shifted[i])/np.sum(shifted[i])
+            np.testing.assert_allclose(after - before, d, atol=2.e-3)
+
+    # A zero shift is the identity, in float32 as well.
+    stamps32 = torch.from_numpy(stamps).float().unsqueeze(1)
+    same = piff.aimodels.shift_stamps(stamps32, torch.zeros(3), torch.zeros(3))
+    np.testing.assert_array_equal(same.numpy(), stamps32.numpy())
+
+    # The shift is differentiable with respect to the stamps.
+    stamps32.requires_grad_(True)
+    out = piff.aimodels.shift_stamps(stamps32, torch.from_numpy(dx), torch.from_numpy(dy))
+    out.sum().backward()
+    assert stamps32.grad is not None
+    assert torch.all(torch.isfinite(stamps32.grad))
+
+
+@requires_torch
+@timer
+def test_train_centered():
+    """Test the training of a centered autoencoder: the decoded stamp is shifted
+    to the sub-pixel position of each star before the comparison with the data.
+    """
+    os.makedirs('output', exist_ok=True)
+    checkpoint_file = os.path.join('output', 'test_aipsf_centered.pth')
+
+    # Noise-free stars of one size, at random sub-pixel positions.
+    sigma = 0.5  # arcsec, i.e. 1.9 pixels: negligible flux at the stamp edge.
+    data = make_training_dict(nstars=64, noise=0., sigma=sigma, max_offset=0.5,
+                              with_weights=False)
+    offsets = np.array([[rec['xCCD'] - np.floor(rec['xCCD'] + 0.5),
+                         rec['yCCD'] - np.floor(rec['yCCD'] + 0.5)] for rec in data.values()])
+    assert np.std(offsets[:, 0]) > 0.2 and np.std(offsets[:, 1]) > 0.2
+
+    # The dataset returns these offsets.
+    dataset = piff.aimodels.PSFDataset(data)
+    assert dataset.use_offsets
+    np.testing.assert_allclose(dataset[5]['offset'].numpy(), offsets[5], atol=1.e-6)
+    assert 'offset' not in piff.aimodels.PSFDataset(data, use_offsets=False)[5]
+
+    train_loader, val_loader = piff.aimodels.create_dataloaders(
+        data, batch_size=16, val_fraction=0.25, seed=42, num_workers=0)
+
+    # A "network" that returns the centered truth for every star.  If the
+    # training applies the right shift (sign, axis, star by star), the loss is
+    # the interpolation error only; without the shift it is the misplacement.
+    image = galsim.Image(GRID_SIZE, GRID_SIZE, scale=0.26)
+    galsim.Gaussian(sigma=sigma, flux=1.).drawImage(image, method='no_pixel')
+    truth = torch.from_numpy(image.array / image.array.sum()).float()
+
+    losses = {}
+    for centered in [True, False]:
+        model = FixedProfileModel(truth, centered=centered)
+        history = piff.aimodels.train_autoencoder(
+            model, train_loader, val_loader, epochs=1, initial_lr=1.e-12, device='cpu',
+            checkpoint_file=checkpoint_file,
+            training_config={'note': 'centered=%s' % centered})
+        losses[centered] = np.mean(history['loss_ae_train'] + history['loss_ae_val'])
+        net_flags = torch.load(checkpoint_file, map_location='cpu')
+        assert net_flags['centered'] is centered
+        assert net_flags['training_config'] == {'note': 'centered=%s' % centered}
+    print('loss with the shift: ', losses[True], ', without: ', losses[False])
+    assert losses[True] < 1.e-3 * losses[False]
+
+    # A real (tiny) centered network trains on these data.
+    torch.manual_seed(1234)
+    model = piff.aimodels.Conv2dAutoEncoder(grid_size=GRID_SIZE, latent_dim=4,
+                                            hidden_channels=2)
+    assert model.centered is True
+    history = piff.aimodels.train_autoencoder(
+        model, train_loader, val_loader, epochs=2, initial_lr=1e-3, device='cpu',
+        checkpoint_file=checkpoint_file)
+    assert np.all(np.isfinite(history['loss_ae_train']))
+    assert piff.aimodels.load_autoencoder(checkpoint_file).centered is True
+    assert piff.AIPSF(scale=0.26, model_file=checkpoint_file).centered is True
+
+    # A centered network cannot be trained on data without star positions ...
+    data_nopos = make_training_dict(nstars=20, with_positions=False)
+    assert not piff.aimodels.PSFDataset(data_nopos).use_offsets
+    with np.testing.assert_raises(ValueError):
+        piff.aimodels.PSFDataset(data_nopos, use_offsets=True)
+    loaders = piff.aimodels.create_dataloaders(data_nopos, batch_size=8, val_fraction=0.2,
+                                               seed=42, num_workers=0)
+    with np.testing.assert_raises(ValueError):
+        piff.aimodels.train_autoencoder(model, *loaders, epochs=1, device='cpu',
+                                        checkpoint_file=checkpoint_file)
+    config = {
+        'input': {'file_name': data_nopos, 'batch_size': 8, 'val_fraction': 0.2,
+                  'seed': 42, 'num_workers': 0},
+        'model': {'grid_size': GRID_SIZE, 'latent_dim': 4, 'hidden_channels': 2},
+        'training': {'epochs': 1, 'device': 'cpu'},
+        'output': {'file_name': checkpoint_file},
+        'verbose': 0,
+    }
+    with np.testing.assert_raises(ValueError):
+        piff.aimodels.train(config)
+    # ... but a network that reproduces the stamps as cut can.
+    config['model']['centered'] = False
+    piff.aimodels.train(config)
+    net = piff.aimodels.load_autoencoder(checkpoint_file)
+    assert net.centered is False
+    # The in-memory training data are not copied into the record of the training.
+    assert net.training_config['input']['file_name'] == '<in-memory data>'
+    assert net.training_config['model']['centered'] is False
+    assert piff.AIPSF(scale=0.26, model_file=checkpoint_file).centered is False
+
 
 @requires_torch
 @timer
@@ -363,6 +594,14 @@ def test_train_config():
     with open(history_file, 'rb') as f:
         history2 = pickle.load(f)
     np.testing.assert_array_equal(history['loss_ae_train'], history2['loss_ae_train'])
+
+    # The network is centered by default, and the checkpoint keeps a record of
+    # the training configuration.
+    net = piff.aimodels.load_autoencoder(checkpoint_file)
+    assert net.centered is True
+    assert net.training_config['model']['latent_dim'] == 4
+    assert net.training_config['training']['epochs'] == 2
+    assert net.training_config['input']['file_name'] == split_dir
 
     # Config validation errors.
     with np.testing.assert_raises(ValueError):
@@ -411,4 +650,6 @@ if __name__ == '__main__':
         test_train_api()
         test_train_weighted()
         test_fit_background()
+        test_shift_stamps()
+        test_train_centered()
         test_train_config()
