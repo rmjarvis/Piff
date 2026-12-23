@@ -387,6 +387,101 @@ def test_gp_interp_anisotropic():
                  l0=20., atol=atol, rtol=rtol, plotting=False)
 
 @timer
+def test_gp_interp_empirical():
+    """Test the empirical-2pcf (TURBO-GP) optimizer.
+    """
+    if not hasattr(treegp, 'empirical_2pcf'):
+        print('treegp does not provide empirical_2pcf.  Skipping test_gp_interp_empirical.')
+        return
+
+    if __name__ == "__main__":
+        nstars = 3000
+    else:
+        nstars = 1200
+
+    # A smooth anisotropic field, with a correlation length much smaller than the field,
+    # and a noise level that gives a clear signal in the 2-point correlation function.
+    noise_level = 1e-3
+    L = get_correlation_length_matrix(4., 0.3, 0.3)
+    invL = np.linalg.inv(L)
+    kernel = "4e-4 * AnisotropicRBF(invLam={0!r})".format(invL)
+    stars_training, stars_validation = make_gaussian_random_fields(
+            kernel, nstars, xlim=-20, ylim=20, seed=30352010, vmax=4e-2,
+            noise_level=noise_level)
+
+    interp = piff.GPInterp(optimizer='empirical-2pcf', max_sep=8., pixel_size=1.,
+                           apod_window='hann', normalize=True, white_noise=0.)
+    assert interp.property_names == ('u', 'v')
+    interp.initialize(stars_training)
+    interp.solve(stars_training)
+    assert all(isinstance(gp.kernel, treegp.EmpiricalCorrelationKernel) for gp in interp.gps)
+
+    y_validation = np.array([star.fit.params for star in stars_validation])
+    stars_test = interp.interpolateList(stars_validation)
+    y_test = np.array([star.fit.params for star in stars_test])
+    # The interpolation captures most of the field variance.
+    resid_var = np.var(y_test - y_validation, axis=0)
+    field_var = np.var(y_validation, axis=0)
+    print('residual variance / field variance = ', resid_var / field_var)
+    assert np.all(resid_var < 0.3 * field_var)
+    # And it is unbiased.
+    assert np.all(np.abs(np.mean(y_test - y_validation, axis=0)) < 0.1 * np.sqrt(field_var))
+
+    # Invalid options.
+    with np.testing.assert_raises(ValueError):
+        piff.GPInterp(optimizer='empirical-2pcf', kernel='RBF(200.)')
+    with np.testing.assert_raises(ValueError):
+        piff.GPInterp(optimizer='empirical-2pcf', apod_anisotropy='banana')
+    with np.testing.assert_raises(ValueError):
+        piff.GPInterp(optimizer='empirical-2pcf', solve_method='banana')
+
+    # Check I/O: the kernel is re-measured from the stored training data.
+    file_name = os.path.join('output', 'test_gp_empirical.fits')
+    with piff.writers.FitsWriter.open(file_name) as w:
+        interp.write(w, 'gp')
+    with piff.readers.FitsReader.open(file_name) as r:
+        interp2 = piff.Interp.read(r, 'gp')
+    assert interp2.optimizer == 'empirical-2pcf'
+    assert interp2.max_sep == 8.
+    assert interp2.pixel_size == 1.
+    assert interp2.apod_window == 'hann'
+    stars_test2 = interp2.interpolateList(stars_validation)
+    y_test2 = np.array([star.fit.params for star in stars_test2])
+    np.testing.assert_allclose(y_test2, y_test, rtol=1.e-5, atol=1.e-6)
+
+    # Stars without parameter uncertainties: the white noise is the only noise term.
+    # With uniform errors, this gives the same answer as above.
+    stars_noerr = [piff.Star(s.data, piff.StarFit(s.fit.params, flux=s.fit.flux))
+                   for s in stars_training]
+    assert stars_noerr[0].fit.params_var is None
+    interp3 = piff.GPInterp(optimizer='empirical-2pcf', max_sep=8., pixel_size=1.,
+                            apod_window='hann', white_noise=noise_level)
+    interp3.initialize(stars_noerr)
+    with CaptureLog() as cl:
+        interp3.solve(stars_noerr, logger=cl.logger)
+    assert 'white_noise' not in cl.output
+    y_test3 = np.array([star.fit.params for star in interp3.interpolateList(stars_validation)])
+    np.testing.assert_allclose(y_test3, y_test, rtol=1.e-5, atol=1.e-6)
+
+    # Without any noise term, a warning is logged.
+    interp4 = piff.GPInterp(optimizer='empirical-2pcf', max_sep=8., pixel_size=1.,
+                            apod_window='hann', white_noise=0.)
+    interp4.initialize(stars_noerr)
+    with CaptureLog() as cl:
+        interp4.solve(stars_noerr, logger=cl.logger)
+    assert 'white_noise' in cl.output
+
+    # The anisotropic apodization and the direct solver also work.
+    interp5 = piff.GPInterp(optimizer='empirical-2pcf', max_sep=8., pixel_size=1.,
+                            apod_anisotropy='auto', solve_method='direct')
+    interp5.initialize(stars_training)
+    interp5.solve(stars_training)
+    y_test5 = np.array([star.fit.params for star in interp5.interpolateList(stars_validation)])
+    resid_var5 = np.var(y_test5 - y_validation, axis=0)
+    assert np.all(resid_var5 < 0.3 * field_var)
+
+
+@timer
 def test_yaml():
 
     if __name__ == '__main__':
@@ -470,4 +565,5 @@ def test_yaml():
 if __name__ == "__main__":
     test_gp_interp_isotropic()
     test_gp_interp_anisotropic()
+    test_gp_interp_empirical()
     test_yaml()

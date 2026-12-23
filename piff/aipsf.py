@@ -50,10 +50,24 @@ class AIPSF(Model):
     * The input stamps must be exactly (grid_size, grid_size) pixels, where
       grid_size comes from the checkpoint (an odd integer, 25 for the
       production networks).
+    * The model is *pixel-native*: the network encodes and decodes raw pixel
+      stamps, so the decoded stamp is always rendered in the pixel frame of the
+      star (with a pixel scale of ``scale``), whatever the WCS of the star image
+      is.  The WCS only matters for the interpolation coordinates (u, v), which
+      may therefore be e.g. focal-plane coordinates in a multi-chip fit.
+      Consequently, when drawing a PSF image with `PSF.draw` through a WCS that
+      is not a simple pixel scale, provide an ``image`` with a
+      ``galsim.PixelScale`` WCS, otherwise GalSim would resample the decoded
+      stamp through that WCS.
     * The latent parameters can be interpolated by any interpolator that works
       on ``star.fit.params`` directly (e.g. Polynomial, KNearestNeighbors,
       GaussianProcess, Mean).  Basis-type interpolators (e.g. BasisPolynomial)
       are not supported, since this is only for PixelGrid.
+    * Optionally (``latent_errors='jacobian'``, the default), the uncertainty
+      of each latent parameter is estimated by propagating the pixel noise of
+      the stamp (from its weight map) through the encoder to first order, and
+      stored in ``star.fit.params_var``.  Interpolators that use the parameter
+      uncertainties (e.g. GaussianProcess) can then weight the stars properly.
 
     Use type name "AIPSF" in a config field to use this model.
 
@@ -69,6 +83,13 @@ class AIPSF(Model):
                         background through the stamp sum (a = sum(data) - N*b).
                         Should match the fit_background_mode used at training.
                         [default: 'free']
+    :param latent_errors:
+                        How to estimate the uncertainties of the latent parameters:
+                        'jacobian' propagates the pixel noise of the stamp through
+                        the encoder to first order (the diagonal of J Sigma J^T,
+                        with J the encoder Jacobian), or 'none' to not estimate
+                        them (``star.fit.params_var`` stays None).
+                        [default: 'jacobian']
     :param logger:      A logger object for logging debug info. [default: None]
     """
     _type_name = 'AIPSF'
@@ -77,16 +98,18 @@ class AIPSF(Model):
     _centered = False
 
     def __init__(self, scale, model_file=None, device='cpu', background_fit_mode='free',
-                 logger=None):
+                 latent_errors='jacobian', logger=None):
         self.scale = scale
         self.model_file = model_file
         self.device = device
         self.background_fit_mode = background_fit_mode
+        self.latent_errors = latent_errors
         self.kwargs = {
             'model_file': model_file,
             'scale': scale,
             'device': device,
             'background_fit_mode': background_fit_mode,
+            'latent_errors': latent_errors,
         }
 
         if model_file is None:
@@ -96,6 +119,9 @@ class AIPSF(Model):
         if background_fit_mode not in ('free', 'normalized'):
             raise ValueError("background_fit_mode must be 'free' or 'normalized'; "
                              "got %r" % (background_fit_mode,))
+        if latent_errors not in ('jacobian', 'none'):
+            raise ValueError("latent_errors must be 'jacobian' or 'none'; "
+                             "got %r" % (latent_errors,))
 
         if logger:
             logger.debug("Loading AIPSF model from %s", model_file)
@@ -109,6 +135,10 @@ class AIPSF(Model):
         if torch is None:
             import torch
         self.net = load_autoencoder(model_file, device=device, logger=logger)
+        # Inference only: no gradients with respect to the network weights are ever
+        # needed (the latent error propagation differentiates with respect to the
+        # input stamp only).
+        self.net.requires_grad_(False)
 
         self.grid_size = self.net.grid_size
         self.latent_dim = self.net.latent_dim
@@ -122,14 +152,16 @@ class AIPSF(Model):
         if torch is None:
             import torch
         self.__dict__.update(state)
+        # Objects pickled before the latent_errors option existed.
+        self.__dict__.setdefault('latent_errors', 'none')
 
-    def _encode(self, star):
-        """Run the encoder on the star's stamp.
+    def _check_stamp(self, star):
+        """Check that the star stamp is usable by the network and return it with its flux.
 
         :param star:    A Star instance with the raw data.
 
-        :returns: (params, flux) where params is the latent vector as a numpy array
-                  and flux is the sum of the input stamp.
+        :returns: (stamp_data, flux) where stamp_data is the raw stamp (numpy array) and
+                  flux is its sum.
         """
         stamp_data = star.data.image.array
 
@@ -144,6 +176,17 @@ class AIPSF(Model):
         flux = np.sum(stamp_data)
         if flux <= 0:
             raise ValueError("Input star has non-positive total flux (%s)." % flux)
+        return stamp_data, flux
+
+    def _encode(self, star):
+        """Run the encoder on the star's stamp.
+
+        :param star:    A Star instance with the raw data.
+
+        :returns: (params, flux) where params is the latent vector as a numpy array
+                  and flux is the sum of the input stamp.
+        """
+        stamp_data, flux = self._check_stamp(star)
         normalized_stamp = stamp_data / flux
 
         # The network expects (Batch, Channel, Height, Width) -> (1, 1, grid_size, grid_size)
@@ -156,6 +199,42 @@ class AIPSF(Model):
         # z is (1, latent_dim)
         params = z.cpu().numpy().flatten()
         return params, flux
+
+    def _latent_variance(self, star):
+        """Estimate the variance of the latent parameters from the pixel noise of the stamp.
+
+        The encoder (including the flux normalization of the stamp) is linearized around
+        the star's stamp: with J = d(latent)/d(pixel) the Jacobian of the encoder, and
+        Sigma the (diagonal) pixel covariance given by the inverse of the weight map, the
+        latent covariance is J Sigma J^T, of which only the diagonal is returned.  Pixels
+        with zero weight (masked) do not contribute.
+
+        :param star:    A Star instance with the raw data.
+
+        :returns: the variance of each latent parameter (numpy array of length latent_dim).
+        """
+        stamp_data, _ = self._check_stamp(star)
+        weight = star.data.weight.array
+        variance = np.zeros_like(stamp_data, dtype=float)
+        good = weight > 0
+        variance[good] = 1. / weight[good]
+
+        data_tensor = torch.from_numpy(np.asarray(stamp_data, dtype=np.float32)).to(self.device)
+
+        def encode(data):
+            normalized = data / data.sum()
+            return self.net.encoder(normalized.unsqueeze(0).unsqueeze(0)).squeeze(0)
+
+        # Shape (latent_dim, grid_size, grid_size)
+        try:
+            jac = torch.autograd.functional.jacobian(encode, data_tensor, vectorize=True)
+        except RuntimeError:  # pragma: no cover
+            # Some layers may not support the vectorized (vmap) backward; fall back to
+            # one backward pass per latent component.
+            jac = torch.autograd.functional.jacobian(encode, data_tensor, vectorize=False)
+        jac = jac.detach().cpu().numpy().astype(float)
+        params_var = np.einsum('ijk,jk->i', jac**2, variance)
+        return params_var
 
     def _store_measured_latents(self, star, params):
         """Store the measured (encoder) latent vector in the star's properties.
@@ -176,7 +255,9 @@ class AIPSF(Model):
         """Initialize a star to work with the current model.
 
         The encoder is run on the star's stamp to get the initial latent vector,
-        and the flux is initialized to the sum of the stamp.
+        and the flux is initialized to the sum of the stamp.  If ``latent_errors``
+        is 'jacobian', the latent uncertainties are estimated as well (see
+        `_latent_variance`) and stored in ``star.fit.params_var``.
 
         The measured latent vector is also stored in ``star.data.properties``
         as 'aipsf_zmeas_{i}' (one scalar per component).  Since initialize runs
@@ -193,8 +274,31 @@ class AIPSF(Model):
         """
         params, flux = self._encode(star)
         self._store_measured_latents(star, params)
-        fit = star.fit.newParams(params, num=self._num, flux=flux)
+        if self.latent_errors == 'jacobian':
+            params_var = self._latent_variance(star)
+        else:
+            params_var = None
+        fit = star.fit.newParams(params, params_var=params_var, num=self._num, flux=flux)
         return Star(star.data, fit)
+
+    def _draw_pixel_frame(self, prof, star):
+        """Draw a profile onto a copy of the star image, in the pixel frame of the star.
+
+        The decoded stamp is a pixel stamp, so it is rendered with a plain pixel scale
+        rather than through the WCS of the star image (which would rotate/rescale it
+        when the WCS is e.g. a focal-plane transform).  The returned image carries the
+        original WCS of the star image again.
+
+        :param prof:    The GalSim profile to draw (already shifted and scaled).
+        :param star:    The Star whose image serves as the template.
+
+        :returns: a new galsim.Image with the drawn model.
+        """
+        image = star.image.copy()
+        image.wcs = galsim.PixelScale(self.scale)
+        prof.drawImage(image, method=self._method, center=star.image_pos)
+        image.wcs = star.image.wcs
+        return image
 
     def fit(self, star, logger=None, convert_func=None, draw_method=None):
         """Fit the model to the star's data.
@@ -204,6 +308,8 @@ class AIPSF(Model):
         `initialize`.  The flux and center are left unchanged; they are updated
         by the reflux step of the PSF fitting.  The chisq and dof of the fit are
         computed so outlier rejection and convergence bookkeeping work as usual.
+        The latent uncertainties estimated by `initialize` are kept (and
+        estimated here if missing).
 
         In addition, the per-star amplitude and local background of the model,
         i.e. (a, b) in data ~ a * psf + b with psf the unit-flux decoded model,
@@ -239,8 +345,7 @@ class AIPSF(Model):
 
         # Compute the chisq of this model prediction, scaled by the current flux estimate.
         prof = self.getProfile(params).shift(star.fit.center) * star.fit.flux
-        image = star.image.copy()
-        prof.drawImage(image, method=self._method, center=star.image_pos)
+        image = self._draw_pixel_frame(prof, star)
         model = image.array.ravel()
 
         data, weight, u, v = star.data.getDataVector()
@@ -276,14 +381,42 @@ class AIPSF(Model):
         star.data.properties['aipsf_a'] = float(a)
         star.data.properties['aipsf_b'] = float(b)
 
-        fit = star.fit.newParams(params, num=self._num, chisq=chisq, dof=dof)
+        if self.latent_errors == 'jacobian' and star.fit.get_params_var(self._num) is None:
+            params_var = self._latent_variance(star)
+        else:
+            params_var = None  # newParams keeps the current value
+        fit = star.fit.newParams(params, params_var=params_var, num=self._num,
+                                 chisq=chisq, dof=dof)
         return Star(star.data, fit)
+
+    def draw(self, star, copy_image=True):
+        """Draw the model on the given image.
+
+        The decoded stamp is rendered in the pixel frame of the star (see the class
+        notes), centered at the star position.
+
+        :param star:        A Star instance with the fitted parameters to use for drawing and a
+                            data field that acts as a template image for the drawn model.
+        :param copy_image:  If False, will use the same image object.
+                            If True, will copy the image and then overwrite it.
+                            [default: True]
+
+        :returns: a new Star instance with the data field having an image of the drawn model.
+        """
+        params = star.fit.get_params(self._num)
+        prof = self.getProfile(params).shift(star.fit.center) * star.fit.flux
+        image = self._draw_pixel_frame(prof, star)
+        if not copy_image:
+            star.image.array[:] = image.array
+            image = star.image
+        return Star(star.data.withNew(image=image), star.fit)
 
     def getProfile(self, params):
         """Get a version of the model as a GalSim GSObject.
 
         The decoder is run on the latent vector to produce a PSF stamp, which is
-        returned as an InterpolatedImage with unit flux.
+        returned as an InterpolatedImage with unit flux, on a grid with pixel
+        scale ``scale``.
 
         :param params:  The latent vector (numpy array).
 

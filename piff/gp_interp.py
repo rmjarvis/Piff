@@ -50,6 +50,15 @@ class GPInterp(Interp):
     or anisotropically.  There are also options to use the traditional maximum likelihood
     optimization or no optimization if preferred.  See the ``optimizer`` parameter below.
 
+    The "empirical-2pcf" optimizer (TURBO-GP, cf. RTN-129 and Gomes et al. 2025) does not
+    fit any kernel at all: the measured two-dimensional 2-point correlation function is
+    cleaned (apodized, Fourier-thresholded) and used directly as the kernel, and the
+    Gaussian process is solved on a grid with FFTs and conjugate gradient.  This scales to
+    tens of thousands of stars (e.g. a full focal plane) in a few seconds per parameter.
+    It needs enough stars to measure a 2-point correlation function (typically several
+    hundred at least), so it is best suited to multi-chip fits.  Note that the kernel
+    argument is ignored by this optimizer (it must be left to its default value).
+
     Use type name "GP" or "GaussianProcess" in a config field to use this interpolant.
 
     :param keys:         A list of keys for properties that will be interpolated.  Must be 2
@@ -59,8 +68,9 @@ class GPInterp(Interp):
                          ``sklearn.gaussian_process.kernels.Kernel`` object. Could be also a list
                          of Kernels objects (one per PSF param).  The reprs of sklear Kernels
                          will work, as well as the repr of a custom treegp VonKarman object.
-                         [default: 'RBF(1)']
-    :param optimizer:    Indicates which techniques to use for optimizing the kernel. Four options
+                         Ignored (and must be left to its default) if optimizer is
+                         "empirical-2pcf".  [default: 'RBF(1)']
+    :param optimizer:    Indicates which techniques to use for optimizing the kernel. Five options
                          are available:
 
                             * "isotropic" = use an isotropic radial 2-point correlation function
@@ -69,6 +79,9 @@ class GPInterp(Interp):
                               correlation function estimated by TreeCorr.
                             * "likelihood" = use the classical Gaussian process maximum
                               likelihood method.
+                            * "empirical-2pcf" = use the measured two-dimensional 2-point
+                              correlation function directly as the kernel, with no
+                              hyperparameter fit (TURBO-GP).
                             * "none" = don't do any kernal optimization.
 
                          [default: "isotropic"]
@@ -81,7 +94,10 @@ class GPInterp(Interp):
     :param white_noise:  A float value that indicate the ammount of white noise that you want to
                          use during the gp interpolation. This is an additional uncorrelated noise
                          added in quadrature to the measured uncertainties of the PSF parameters.
-                         This should be given as a "sigma" value, not a variance. [default: 0.]
+                         This should be given as a "sigma" value, not a variance.  If the stars
+                         carry no parameter uncertainties (``star.fit.params_var`` is None), this
+                         is the only noise term, and it should be set to a non-zero value.
+                         [default: 0.]
     :param nbins:        Number of bins (in each direction using a 2D correlation function)
                          used in TreeCorr to compute the 2-point correlation function. Used only if
                          optimizer is "isotropic" or "anisotropic". [default: 20]
@@ -92,7 +108,10 @@ class GPInterp(Interp):
     :param max_sep:      Maximum separation between pairs when computing 2-point correlation
                          function in arcsec (or more generally the same units as the keys).
                          Compute automaticaly if it is not given. Used only if optimizer is
-                         "isotropic" or "anisotropic".  [default: None]
+                         "isotropic", "anisotropic" or "empirical-2pcf".  For "empirical-2pcf",
+                         this is also the half width of the 2-point correlation function grid
+                         used as the kernel (the kernel is zero beyond this separation).
+                         [default: None]
     :param l0:           Initial guess for correlation length when optimzer is "anisotropic" in
                          arcsec (or more generally the same units as the keys). [default: 3000.]
     :param average_fits: A fits file that have the spatial average functions of PSF parameters
@@ -101,6 +120,36 @@ class GPInterp(Interp):
     :param n_neighbors:  Number of neighbors to use for interpolating the spatial average using
                          a KNeighbors interpolation. Used only if average_fits is not None.
                          [defaulf: 4]
+    :param pixel_size:   Pixel size of the 2-point correlation function grid used as the kernel,
+                         in the same units as the keys.  Used only if optimizer is
+                         "empirical-2pcf".  [default: None, which means treegp picks it from the
+                         star density]
+    :param power_threshold: Signal-to-noise threshold below which Fourier modes of the measured
+                         2-point correlation function are set to zero.  Used only if optimizer
+                         is "empirical-2pcf".  [default: 2.5]
+    :param apodize:      Whether to apodize the measured 2-point correlation function before
+                         taking its Fourier transform.  Used only if optimizer is
+                         "empirical-2pcf".  [default: True]
+    :param apod_window:  Apodization window function: "blackman-harris" or "hann".  Used only
+                         if optimizer is "empirical-2pcf".  [default: "blackman-harris"]
+    :param apod_radius:  Separation (same units as the keys) where the apodization window
+                         reaches zero.  Used only if optimizer is "empirical-2pcf".
+                         [default: None, which means max_sep]
+    :param apod_anisotropy: Anisotropy of the apodization window: None (isotropic) or "auto"
+                         (measure the anisotropy of the 2-point correlation function with
+                         adaptive moments and use a matched elliptical window).  Used only if
+                         optimizer is "empirical-2pcf".  [default: None]
+    :param apod_g_scale: Factor multiplying the measured anisotropy of the apodization window
+                         when apod_anisotropy is "auto".  Used only if optimizer is
+                         "empirical-2pcf".  [default: 1.]
+    :param solve_method: How to solve the Gaussian process for the "empirical-2pcf" optimizer:
+                         "spectral" (grid convolution with FFTs and conjugate gradient; fast
+                         and memory-light) or "direct" (dense Cholesky).  Used only if
+                         optimizer is "empirical-2pcf".  [default: None, which means "spectral"]
+    :param cg_rtol:      Relative tolerance of the conjugate gradient solve when solve_method
+                         is "spectral".  [default: 1.e-7]
+    :param cg_maxiter:   Maximum number of conjugate gradient iterations when solve_method is
+                         "spectral".  [default: 500]
     :param logger:       A logger object for logging debug info. [default: None]
     """
     _type_name = 'GP'
@@ -110,13 +159,18 @@ class GPInterp(Interp):
         'none' : 'none',
         'likelihood' : 'log-likelihood',
         'isotropic' : 'two-pcf',
-        'anisotropic' : 'anisotropic'
+        'anisotropic' : 'anisotropic',
+        'empirical-2pcf' : 'empirical-2pcf',
     }
 
     def __init__(self, keys=('u','v'), kernel='RBF(1)',
                  optimizer='isotropic', normalize=True, l0=3000.,
                  white_noise=0., n_neighbors=4, average_fits=None,
                  nbins=20, min_sep=None, max_sep=None,
+                 pixel_size=None, power_threshold=2.5, apodize=True,
+                 apod_window='blackman-harris', apod_radius=None,
+                 apod_anisotropy=None, apod_g_scale=1.,
+                 solve_method=None, cg_rtol=1.e-7, cg_maxiter=500,
                  rows=None, logger=None):
 
         self.keys = keys
@@ -131,11 +185,44 @@ class GPInterp(Interp):
         self.white_noise = white_noise
         self.kernel = kernel
         self.rows = rows
+        self.pixel_size = pixel_size
+        self.power_threshold = power_threshold
+        self.apodize = apodize
+        self.apod_window = apod_window
+        self.apod_radius = apod_radius
+        # Allow the string 'none' (convenient in config files) as a synonym for None.
+        if isinstance(apod_anisotropy, str) and apod_anisotropy.lower() == 'none':
+            apod_anisotropy = None
+        self.apod_anisotropy = apod_anisotropy
+        self.apod_g_scale = apod_g_scale
+        self.solve_method = solve_method
+        self.cg_rtol = cg_rtol
+        self.cg_maxiter = cg_maxiter
 
+        # All the constructor arguments (except rows and logger) are saved, so that a
+        # serialized interpolator can be rebuilt with the same settings.
         self.kwargs = {
             'keys': keys,
+            'kernel': kernel,
             'optimizer': optimizer,
-            'kernel': kernel
+            'normalize': normalize,
+            'l0': l0,
+            'white_noise': white_noise,
+            'n_neighbors': n_neighbors,
+            'average_fits': average_fits,
+            'nbins': nbins,
+            'min_sep': min_sep,
+            'max_sep': max_sep,
+            'pixel_size': pixel_size,
+            'power_threshold': power_threshold,
+            'apodize': apodize,
+            'apod_window': apod_window,
+            'apod_radius': apod_radius,
+            'apod_anisotropy': self.apod_anisotropy,
+            'apod_g_scale': apod_g_scale,
+            'solve_method': solve_method,
+            'cg_rtol': cg_rtol,
+            'cg_maxiter': cg_maxiter,
         }
         self.set_num(None)
 
@@ -146,15 +233,63 @@ class GPInterp(Interp):
         else:
             raise TypeError("kernel should be a string a list or a numpy.ndarray of string")
 
-        if self.optimizer not in ['anisotropic', 'isotropic', 'likelihood', 'none']:
-            raise ValueError("Only anisotropic, isotropic, likelihood, and " \
-                             "none are supported for optimizer. Current value: %s"%(self.optimizer))
+        if self.optimizer not in self.treegp_alias:
+            raise ValueError("Only %s are supported for optimizer. Current value: %s"%(
+                             ", ".join(self.treegp_alias.keys()), self.optimizer))
+
+        if self.optimizer == 'empirical-2pcf':
+            if not hasattr(treegp, 'empirical_2pcf'):
+                raise ImportError("The empirical-2pcf optimizer requires treegp >= 1.5. "
+                                  "Current version: %s"%treegp.__version__)
+            if any(ker != 'RBF(1)' for ker in self.kernel_template):
+                raise ValueError("The empirical-2pcf optimizer builds its own kernel from the "
+                                 "measured 2-point correlation function, so the kernel argument "
+                                 "must be left to its default value. Current value: %r"%(kernel,))
+            if self.apod_anisotropy not in (None, 'auto'):
+                raise ValueError("apod_anisotropy must be None or 'auto'. Current value: %r"%(
+                                 apod_anisotropy,))
+            if self.solve_method not in (None, 'spectral', 'direct'):
+                raise ValueError("solve_method must be None, 'spectral' or 'direct'. "
+                                 "Current value: %r"%(solve_method,))
 
     @property
     def property_names(self):
         """List of properties used by this interpolant.
         """
         return self.keys
+
+    def _make_gp(self, kernel, indice_meanify):
+        """Build the treegp.GPInterpolation object for one parameter.
+
+        :param kernel:          The kernel string for this parameter.
+        :param indice_meanify:  The index of this parameter in the average_fits file.
+
+        :returns: a treegp.GPInterpolation instance.
+        """
+        # Note: the white noise is added in quadrature to the parameter errors by solve()
+        # (so it is part of the stored Y_ERR), so treegp must not add it a second time.
+        kwargs = dict(kernel=kernel,
+                      optimizer=self.treegp_alias[self.optimizer],
+                      normalize=self.normalize,
+                      p0=[self.l0, 0, 0], white_noise=0.,
+                      n_neighbors=self.n_neighbors,
+                      average_fits=self.average_fits, indice_meanify=indice_meanify,
+                      nbins=self.nbins,
+                      min_sep=self.min_sep, max_sep=self.max_sep)
+        if self.optimizer == 'empirical-2pcf':
+            # Only pass these for the empirical optimizer, so the other optimizers keep
+            # working with older treegp versions.
+            kwargs.update(pixel_size=self.pixel_size,
+                          power_threshold=self.power_threshold,
+                          apodize=self.apodize,
+                          apod_window=self.apod_window,
+                          apod_radius=self.apod_radius,
+                          apod_anisotropy=self.apod_anisotropy,
+                          apod_g_scale=self.apod_g_scale,
+                          solve_method=self.solve_method,
+                          cg_rtol=self.cg_rtol,
+                          cg_maxiter=self.cg_maxiter)
+        return treegp.GPInterpolation(**kwargs)
 
     def _fit(self, X, y, y_err=None, logger=None):
         """Update the GaussianProcess with data
@@ -172,10 +307,12 @@ class GPInterp(Interp):
         # set the treecorr max_threads to 1 during this calculation.
         from treecorr import set_max_omp_threads
         set_max_omp_threads(1)
-        for i in range(self.nparams):
-            self.gps[i].initialize(X, y[:,i], y_err=y_err[:,i])
-            self.gps[i].solve()
-        set_max_omp_threads(None)
+        try:
+            for i in range(self.nparams):
+                self.gps[i].initialize(X, y[:,i], y_err=y_err[:,i])
+                self.gps[i].solve()
+        finally:
+            set_max_omp_threads(None)
 
     def _predict(self, Xstar):
         """ Predict responses given covariates.
@@ -222,15 +359,7 @@ class GPInterp(Interp):
         self.gps = []
 
         for i in range(self.nparams):
-
-            gp = treegp.GPInterpolation(kernel=self.kernels[i],
-                                        optimizer=self.treegp_alias[self.optimizer],
-                                        normalize=self.normalize,
-                                        p0=[self.l0, 0, 0], white_noise=self.white_noise,
-                                        n_neighbors=self.n_neighbors,
-                                        average_fits=self.average_fits, indice_meanify = i,
-                                        nbins=self.nbins,
-                                        min_sep=self.min_sep, max_sep=self.max_sep)
+            gp = self._make_gp(self.kernels[i], i)
             self.gps.append(gp)
 
         self._init_theta = np.array([gp.kernel_template.theta for gp in self.gps])
@@ -243,9 +372,23 @@ class GPInterp(Interp):
         :param stars:    A list of Star instances to interpolate between
         :param logger:   A logger object for logging debug info. [default: None]
         """
+        from .config import LoggerWrapper
+        logger = LoggerWrapper(logger)
+
         X = np.array([self.getProperties(star) for star in stars])
         y = np.array([star.fit.get_params(self._num) for star in stars])
-        y_err = np.sqrt(np.array([star.fit.get_params_var(self._num) for star in stars]))
+        params_var = [star.fit.get_params_var(self._num) for star in stars]
+        if any(pv is None for pv in params_var):
+            # Some models (e.g. AIPSF) do not estimate parameter uncertainties.  Use zero
+            # errors; the white_noise term is then the only noise in the GP.
+            y_err = np.zeros_like(y, dtype=float)
+            if self.white_noise == 0:
+                logger.warning("The stars carry no parameter uncertainties and white_noise "
+                               "is 0: the Gaussian process will be solved without any noise "
+                               "term, which may be ill-conditioned.  Consider setting "
+                               "white_noise > 0.")
+        else:
+            y_err = np.sqrt(np.array(params_var))
 
         y = np.array([y[:,i] for i in self.rows]).T
         y_err = np.array([y_err[:,i] for i in self.rows]).T
@@ -306,9 +449,14 @@ class GPInterp(Interp):
         """
         # Note, we're only storing the training data and hyperparameters here, which means the
         # Cholesky decomposition will have to be re-computed when this object is read back from
-        # disk.
+        # disk.  For the empirical-2pcf optimizer, the kernel has no hyperparameters (it is
+        # a tabulated correlation function), and it is re-measured from the training data
+        # when reading back.
         init_theta = np.array([self._init_theta[i] for i in range(self.nparams)])
-        fit_theta = np.array([ker.theta for ker in self.kernels])
+        if self.optimizer == 'empirical-2pcf':
+            fit_theta = init_theta
+        else:
+            fit_theta = np.array([ker.theta for ker in self.kernels])
         dtypes = [('INIT_THETA', init_theta.dtype, init_theta.shape),
                   ('FIT_THETA', fit_theta.dtype, fit_theta.shape),
                   ('X', self._X.dtype, self._X.shape),
@@ -336,8 +484,8 @@ class GPInterp(Interp):
         data = reader.read_table('kernel')
         assert data is not None
         # Run fit to set up GP, but don't actually do any hyperparameter optimization. Just
-        # set the GP up using the current hyperparameters.
-        # Need to give back average fits files if needed.
+        # set the GP up using the stored hyperparameters.  (The empirical-2pcf kernel is
+        # re-measured from the stored training data, which is deterministic.)
 
         init_theta = np.atleast_1d(data['INIT_THETA'][0])
         fit_theta = np.atleast_1d(data['FIT_THETA'][0])
@@ -357,18 +505,23 @@ class GPInterp(Interp):
             self.kernels = [ker for ker in self.kernel_template]
 
         self.gps = []
-        for i in range(self.nparams):
-
-            gp = treegp.GPInterpolation(kernel=self.kernels[i],
-                                        optimizer=self.treegp_alias[self.optimizer],
-                                        normalize=self.normalize,
-                                        p0=[3000., 0.,0.],
-                                        white_noise=self.white_noise, n_neighbors=4,
-                                        average_fits=None,
-                                        nbins=20, min_sep=None, max_sep=None)
-            gp.kernel_template.clone_with_theta(fit_theta[i])
-            gp.initialize(self._X, self._y[:,i], y_err=self._y_err[:,i])
-            self.gps.append(gp)
+        from treecorr import set_max_omp_threads
+        set_max_omp_threads(1)
+        try:
+            for i in range(self.nparams):
+                gp = self._make_gp(self.kernels[i], i)
+                # The stored Y_ERR already includes the white_noise term.
+                gp.initialize(self._X, self._y[:,i], y_err=self._y_err[:,i])
+                if self.optimizer == 'empirical-2pcf':
+                    gp.solve()
+                else:
+                    # treegp.initialize resets the kernel from the template, so install the
+                    # fitted hyperparameters afterwards.  (clone_with_theta returns a copy.)
+                    gp.kernel = gp.kernel_template.clone_with_theta(np.atleast_1d(fit_theta[i]))
+                self.gps.append(gp)
+        finally:
+            set_max_omp_threads(None)
+        self.kernels = [gp.kernel for gp in self.gps]
 
 class GaussianProcess(GPInterp):
     # An alternate name for GPInterp for people who like clearer, more verbose names

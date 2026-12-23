@@ -73,3 +73,13 @@ Gaussian process interpolation
     .. automethod:: piff.GPInterp._predict
     .. automethod:: piff.GPInterp._finish_write
     .. automethod:: piff.GPInterp._finish_read
+
+Grid interpolation
+------------------
+
+.. autoclass:: piff.GridInterp
+   :members:
+
+    .. automethod:: piff.GridInterp._basis
+    .. automethod:: piff.GridInterp._finish_write
+    .. automethod:: piff.GridInterp._finish_read

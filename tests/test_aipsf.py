@@ -348,6 +348,183 @@ def test_single_image():
 
 @requires_torch
 @timer
+def test_latent_errors():
+    """Test the propagation of the pixel noise to the latent parameters.
+    """
+    os.makedirs('output', exist_ok=True)
+    file_name = os.path.join('output', 'test_aipsf_errors.pth')
+    latent_dim = 4
+    make_checkpoint(file_name, latent_dim=latent_dim)
+
+    du = 0.26
+    noise = 0.5
+    rng = galsim.BaseDeviate(4321)
+    mod = piff.AIPSF(scale=du, model_file=file_name)
+    assert mod.latent_errors == 'jacobian'
+
+    star = make_gaussian_star(du=du, noise=noise, rng=rng)
+    star = mod.initialize(star)
+    var = star.fit.params_var
+    assert var is not None
+    assert var.shape == (latent_dim,)
+    assert np.all(np.isfinite(var))
+    assert np.all(var > 0.)
+
+    # The variance scales as the pixel variance: doubling the weight halves it.
+    weight2 = galsim.Image(star.data.weight.array * 2., wcs=star.data.weight.wcs,
+                           bounds=star.data.weight.bounds, copy=True)
+    star2 = piff.Star(star.data.withNew(weight=weight2), piff.StarFit(None, flux=1.))
+    star2 = mod.initialize(star2)
+    np.testing.assert_allclose(star2.fit.params_var, var / 2., rtol=1.e-6)
+
+    # Masked pixels (zero weight) do not contribute.
+    weight3 = star.data.weight.copy()
+    weight3.array[:5, :] = 0.
+    star3 = piff.Star(star.data.withNew(weight=weight3), piff.StarFit(None, flux=1.))
+    star3 = mod.initialize(star3)
+    assert np.all(star3.fit.params_var <= var)
+
+    # fit keeps the variance estimated by initialize.
+    star_fit = mod.fit(star, draw_method='no_pixel')
+    np.testing.assert_array_equal(star_fit.fit.params_var, var)
+    # And estimates it if missing.
+    star_fit2 = mod.fit(piff.Star(star.data, piff.StarFit(None, flux=1.)), draw_method='no_pixel')
+    np.testing.assert_allclose(star_fit2.fit.params_var, var, rtol=1.e-6)
+
+    # Compare with a Monte-Carlo estimate: encode many noise realizations of the same
+    # (noiseless) star and take the sample variance of the latents.
+    clean = make_gaussian_star(du=du, noise=0.)
+    weight_mc = galsim.Image(np.full(clean.image.array.shape, 1./noise**2),
+                             wcs=clean.data.weight.wcs, bounds=clean.image.bounds, copy=True)
+    clean = piff.Star(clean.data.withNew(weight=weight_mc), clean.fit)
+    clean_arr = clean.image.array.copy()
+    nreal = 400
+    zs = []
+    for i in range(nreal):
+        s = make_gaussian_star(du=du, noise=0.)
+        s.image.array[:] = clean_arr
+        s.image.addNoise(galsim.GaussianNoise(sigma=noise, rng=rng))
+        z, _ = mod._encode(s)
+        zs.append(z)
+    mc_var = np.var(np.array(zs), axis=0)
+    jac_var = mod.initialize(clean).fit.params_var
+    print('MC variance = ', mc_var)
+    print('Jacobian variance = ', jac_var)
+    # The network is mildly non-linear and the MC has 400 realizations, so only ask
+    # for rough agreement.
+    np.testing.assert_allclose(jac_var, mc_var, rtol=0.5)
+
+    # latent_errors='none' leaves params_var unset, and the option round trips.
+    mod_none = piff.AIPSF(scale=du, model_file=file_name, latent_errors='none')
+    star_none = mod_none.initialize(make_gaussian_star(du=du, noise=noise, rng=rng))
+    assert star_none.fit.params_var is None
+    star_none = mod_none.fit(star_none, draw_method='no_pixel')
+    assert star_none.fit.params_var is None
+    assert mod_none.kwargs['latent_errors'] == 'none'
+    with np.testing.assert_raises(ValueError):
+        piff.AIPSF(scale=du, model_file=file_name, latent_errors='banana')
+
+
+@requires_torch
+@timer
+def test_pixel_frame():
+    """Test that the model is rendered in the pixel frame whatever the star WCS is.
+    """
+    os.makedirs('output', exist_ok=True)
+    file_name = os.path.join('output', 'test_aipsf_frame.pth')
+    make_checkpoint(file_name)
+
+    du = 0.26
+    rng = galsim.BaseDeviate(2468)
+    mod = piff.AIPSF(scale=du, model_file=file_name)
+
+    # Reference star with a plain pixel scale.
+    star = make_gaussian_star(du=du, noise=0.3, rng=rng)
+    star = mod.fit(mod.initialize(star), draw_method='no_pixel')
+    drawn = mod.draw(star).image.array
+
+    # The same stamp with a rotated and slightly stretched WCS (e.g. a focal-plane
+    # transform of a rotated chip).
+    wcs = galsim.JacobianWCS(0., 1.05*du, -du, 0.)
+    image = galsim.Image(star.image.array.copy(), wcs=wcs, bounds=star.image.bounds)
+    weight = galsim.Image(star.data.weight.array.copy(), wcs=wcs, bounds=star.image.bounds)
+    data = piff.StarData(image, star.image_pos, weight=weight, field_pos=galsim.PositionD(3., 4.))
+    star_rot = piff.Star(data, piff.StarFit(None, flux=1.))
+    star_rot = mod.fit(mod.initialize(star_rot), draw_method='no_pixel')
+
+    # Same latents, same chisq, same rendered stamp, and the drawn star keeps its WCS.
+    np.testing.assert_array_equal(star_rot.fit.params, star.fit.params)
+    np.testing.assert_allclose(star_rot.fit.chisq, star.fit.chisq, rtol=1.e-8)
+    drawn_rot = mod.draw(star_rot)
+    np.testing.assert_allclose(drawn_rot.image.array, drawn, rtol=1.e-8)
+    assert drawn_rot.image.wcs == wcs
+    # The interpolation coordinates come from the WCS, not from the pixel frame.
+    assert star_rot.data['u'] == 3. and star_rot.data['v'] == 4.
+
+    # copy_image=False draws into the star image itself.
+    star_rot2 = mod.draw(star_rot, copy_image=False)
+    np.testing.assert_allclose(star_rot.image.array, drawn, rtol=1.e-8)
+    np.testing.assert_allclose(star_rot2.image.array, drawn, rtol=1.e-8)
+
+
+@requires_torch
+@timer
+def test_gp_interp():
+    """Test a fit with the GP interpolator, which uses the latent uncertainties.
+    """
+    os.makedirs('output', exist_ok=True)
+    file_name = os.path.join('output', 'test_aipsf_gp.pth')
+    latent_dim = 4
+    make_checkpoint(file_name, latent_dim=latent_dim)
+
+    du = 0.26
+    rng = galsim.BaseDeviate(1357)
+    np_rng = np.random.RandomState(1357)
+    stars = []
+    for fpu in np.linspace(-1., 1., 4):
+        for fpv in np.linspace(-1., 1., 4):
+            sigma = 1.2 + 0.1*fpu - 0.05*fpv
+            flux = 100. + 100*np_rng.rand()
+            stars.append(make_gaussian_star(sigma=sigma, flux=flux, du=du, fpu=fpu, fpv=fpv,
+                                            noise=0.1, rng=rng))
+
+    config = {
+        'type': 'Simple',
+        'model': {'type': 'AIPSF', 'scale': du, 'model_file': file_name},
+        'interp': {'type': 'GP', 'optimizer': 'none', 'kernel': 'RBF(1.)',
+                   'white_noise': 0.01},
+        'max_iter': 3,
+    }
+    psf = piff.PSF.process(config)
+    assert type(psf.interp) is piff.GPInterp
+    psf.set_context(wcs={0: galsim.PixelScale(du)})
+    psf.fit(stars, logger=None)
+
+    # The latent uncertainties were used as the GP errors (in quadrature with the
+    # white noise).
+    assert psf.interp._y_err.shape[1] == latent_dim
+    assert np.all(psf.interp._y_err > 0.01)
+    for s in psf.stars:
+        assert s.fit.params_var is not None
+        assert np.all(np.isfinite(s.fit.params))
+
+    target = piff.Star.makeTarget(x=GRID_SIZE/2, y=GRID_SIZE/2, u=0.3, v=-0.2, scale=du,
+                                  stamp_size=GRID_SIZE)
+    test_star = psf.drawStar(target)
+    assert np.all(np.isfinite(test_star.image.array))
+
+    # Without latent errors, the white noise is the only noise term; still works.
+    config['model']['latent_errors'] = 'none'
+    psf2 = piff.PSF.process(config)
+    psf2.set_context(wcs={0: galsim.PixelScale(du)})
+    psf2.fit(stars, logger=None)
+    assert np.all(psf2.interp._y_err == 0.01)
+    test_star2 = psf2.drawStar(target)
+    assert np.all(np.isfinite(test_star2.image.array))
+
+
+@requires_torch
+@timer
 def test_errors():
     """Test that invalid inputs raise appropriate errors.
     """
@@ -415,4 +592,7 @@ if __name__ == '__main__':
         test_grid_sizes()
         test_aipsf_model()
         test_single_image()
+        test_latent_errors()
+        test_pixel_frame()
+        test_gp_interp()
         test_errors()
