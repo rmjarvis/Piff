@@ -43,46 +43,60 @@ class SingleChipPSF(PSF):
     The config dict can use parsed values that use ``image_num`` which runs from
     0 to n_chip-1 if any configuration parameters should change for different chips.
 
+    :param psf_by_chip: A dictionary of PSF instances keyed by chipnum.
     :param nproc:       How many multiprocessing processes to use for running multiple
                         chips at once. [default: 1]
-    :param config:      PSF configuration supplied by the config parser for per-chip
-                        evaluation.
-    :param base:        Full configuration used to resolve per-chip references. [default: None]
     """
     _type_name = 'SingleChip'
 
-    def __init__(self, single_psf=None, nproc=1, config=None, base=None):
-        if isinstance(single_psf, PSF):
-            warnings.warn('Passing single_psf to SingleChipPSF is deprecated. '
-                          'Use a PSF configuration with type SingleChip instead.',
-                          DeprecationWarning, stacklevel=2)
-        self.single_psf = single_psf
+    def __init__(self, psf_by_chip=None, nproc=1, *, single_psf=None):
+        # The old name was single_psf. Use that if the user provided it or got it from a read.
+        # This makes sure older .piff files before the name change remain readable.
+        if psf_by_chip is None:
+            psf_by_chip = single_psf
+            if psf_by_chip is None:
+                raise TypeError("psf_by_chip is required for SingleChipPSF")
+        self.single_psf = None
+        if isinstance(psf_by_chip, dict):
+            self.psf_by_chip = psf_by_chip.copy()
+        else:
+            # The other normal case is psf_by_chip=0, awaiting _finish_read.
+            self.psf_by_chip = {}
+            if psf_by_chip != 0:
+                # But if not, then this is the old style where a single PSF was passed.
+                # This construction pattern is now deprecated.
+                warnings.warn('Passing a single PSF instance to SingleChipPSF is deprecated. '
+                              'Pass a dictionary keyed by chipnum, e.g. {0: single_psf} '
+                              'for chip 0.', DeprecationWarning, stacklevel=2)
+                self.single_psf = psf_by_chip
         self.nproc = nproc
-        self.config = config
-        self.base = base
-        self.psf_by_chip = {}
 
         self.kwargs = {
-            'single_psf': 0,
+            'psf_by_chip': 0,  # This will be resolved by _finish_read
             'nproc' : nproc,
         }
         self.set_num(None)
 
     def set_context(self, wcs, pointing=None, bandpass=None):
         super().set_context(wcs, pointing, bandpass)
+        if self.single_psf is not None:
+            # Convert the deprecated single-PSF argument once the chip IDs are known.
+            self.psf_by_chip = {chipnum: copy.deepcopy(self.single_psf) for chipnum in wcs}
+            self.single_psf = None
         for chipnum, chip_wcs in wcs.items():
             psf = self.psf_by_chip.get(chipnum)
             if psf is not None:
                 psf.set_context({chipnum: chip_wcs}, self.pointing, self.bandpass)
 
     @classmethod
-    def parseKwargs(cls, config, base, logger):
+    def parseKwargs(cls, config, base, logger, chipnums=None):
         """Parse the psf field of a configuration dict and return the kwargs to use for
         initializing an instance of the class.
 
         :param config:      The psf field of the configuration dict, config['psf']
         :param base:        The base configuration dict.
-        :param logger:      A logger object for logging debug info. [default: None]
+        :param logger:      A logger object for logging debug info.
+        :param chipnums:    A list of chipnums to make PSFs for.
 
         :returns: a kwargs dict to pass to the initializer
         """
@@ -96,11 +110,25 @@ class SingleChipPSF(PSF):
         nproc = kwargs.get('nproc', 1)
         config.pop('nproc', None)
 
-        # Preserve the chip configuration, including its type, for per-image evaluation.
+        # Build the PSF for each chip.
+        # Normally, these are all identical, as the PSF config typically doesn't depend
+        # on image_num. But it's allowed and may be important if there are parameters that
+        # vary by chip, so just build each one independently.
         config['type'] = config.pop('single_type', 'Simple')
-        return dict(nproc=nproc,
-                    config=galsim.config.CleanConfig(config),
-                    base=galsim.config.CleanConfig(base))
+        psf_by_chip = {}
+        if chipnums is None:
+            warnings.warn("SingleChipPSF.parseKwargs now requires chipnums parameter. "
+                          "Use `chipnums=[0]` if you only have a single chip.",
+                          DeprecationWarning, stacklevel=2)
+            # This will also give a deprecation warning about psf_by_chip being a single PSF,
+            # but it will still work. set_context will convert it to the correct dict.
+            psf_by_chip = PSF.process(config, base, logger)
+        else:
+            for image_num, chipnum in enumerate(chipnums):
+                base['image_num'] = image_num
+                base['index_key'] = 'image_num'
+                psf_by_chip[chipnum] = PSF.process(config, base, logger)
+        return dict(psf_by_chip=psf_by_chip, nproc=nproc)
 
     def fit(self, stars, wcs=None, pointing=None, logger=None, convert_funcs=None,
             draw_method=None):
@@ -124,30 +152,14 @@ class SingleChipPSF(PSF):
             logger.error("WARNING: wcs should now be set with set_context before calling fit.")
             self.set_context(wcs, pointing)
 
-        # Build the PSF instance for each chip so any parameter values that vary by image_num
-        # get correctly parsed.
         args = []
         chipnums = []
-        for image_num, chipnum in enumerate(self.wcs):
+        for chipnum in self.wcs:
             psf_chip = self.psf_by_chip.get(chipnum)
             if psf_chip is None:
-                if self.config is not None:
-                    base = galsim.config.CleanConfig(self.base)
-                    base['image_num'] = image_num
-                    base['index_key'] = 'image_num'
-                    config = galsim.config.CleanConfig(self.config)
-                    config['type'] = galsim.config.ParseValue(config, 'type', base, str)[0]
-                    psf_chip = PSF.process(config, base, logger)
-                elif isinstance(self.single_psf, PSF):
-                    psf_chip = copy.deepcopy(self.single_psf)
-                else:
-                    # psf_chip is None.
-                    # This can happen if a saved PSF model had failures for some of the
-                    # individual chip fits, and then calls fit() again. The psf for these
-                    # chips was set to None.
-                    continue
+                # This can happen when a previous fit failed for this chip.
+                continue
             psf_chip.set_num(self._num)
-            psf_chip.set_context({chipnum: self.wcs[chipnum]}, self.pointing, self.bandpass)
             stars_chip = [star for star in stars if star['chipnum'] == chipnum]
             args.append((chipnum, psf_chip, stars_chip))
             chipnums.append(chipnum)

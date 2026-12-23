@@ -252,7 +252,7 @@ def test_wrongwcs():
 
 @timer
 def test_single():
-    """Same as test_focal, but using the SingleCCD PSF type, which does a separate fit on each CCD.
+    """Same as test_focal, but using the SingleChip PSF type, which does a separate fit on each chip.
     Each chip has a different Moffate beta value based on the image_num.
     """
     wcs1 = galsim.TanWCS(
@@ -378,21 +378,22 @@ def test_single():
     # Make sure old pattern of giving wcs, pointing in fit() still works.
     objects, wcs_dict, pointing, bandpass = piff.Input.process(config['input'], logger=logger)
     assert bandpass is None
+    old_config = galsim.config.CleanConfig(config)
+    old_config['psf']['model']['beta'] = 2.5
+    with pytest.warns(DeprecationWarning, match='SingleChipPSF.parseKwargs now requires chipnums'):
+        psf_old = piff.PSF.process(old_config['psf'], logger=cl.logger)
     with CaptureLog(level=2) as cl:
-        psf_old = piff.PSF.process(config['psf'], logger=cl.logger)
         psf_old.fit(objects, wcs_dict, pointing, logger=cl.logger)
     assert "wcs should now be set with set_context" in cl.output
-
-    for chipnum, data in [(1, data1), (2, data2)]:
-        x = data['x'][0]
-        y = data['y'][0]
-        im = psf.draw(x, y, chipnum=chipnum)
-        im_old = psf_old.draw(x, y, chipnum=chipnum)
-        np.testing.assert_almost_equal(im_old.array, im.array)
+    x = data1['x'][0]
+    y = data1['y'][0]
+    im = psf.draw(x, y, chipnum=1)
+    im_old = psf_old.draw(x, y, chipnum=1)
+    np.testing.assert_almost_equal(im_old.array, im.array)
 
     # Passing a concrete PSF directly is deprecated but still works.
     single_psf = piff.SimplePSF(piff.Moffat(beta=2.5), piff.Polynomial(order=2))
-    with pytest.warns(DeprecationWarning, match='Passing single_psf'):
+    with pytest.warns(DeprecationWarning, match='Passing a single PSF instance'):
         psf_direct = piff.SingleChipPSF(single_psf)
     objects1 = [obj for obj in objects if obj['chipnum'] == 1]
     psf_direct.set_context({1: wcs_dict[1]}, pointing)
@@ -428,7 +429,7 @@ def test_single():
     raw2 = psf.psf_by_chip[star['chipnum']]._getRawProfile(star)
     assert raw1 == raw2
 
-    # Chipnum is required as a property to use SingleCCDPSF
+    # Chipnum is required as a property to use SingleChipPSF
     star1 = piff.Star.makeTarget(x=x, y=y, wcs=wcs, stamp_size=48, pointing=field_center)
     with np.testing.assert_raises(ValueError):
         psf.drawStar(star1)
@@ -447,6 +448,8 @@ def test_single():
         psf.draw(x, y, chipnum=22)
     with np.testing.assert_raises(ValueError):
         psf.get_profile(x, y, chipnum=22)
+
+    np.testing.assert_raises(TypeError, piff.SingleChipPSF)
 
 
 @timer
@@ -576,8 +579,8 @@ def test_parallel():
     assert "No stars left to fit.  Cannot find PSF model." in cl.output
     assert "Solutions failed for chipnums: [3]" in cl.output
 
-    # After roundtrip through a file, trying to refit cannot recover the one that raised an
-    # exception, since the original config information is no longer available.
+    # After roundtrip through a file, trying to refit cannot recover the chip that raised an
+    # exception, since there is no fitted model for that chip.
     failed_file = os.path.join('output', 'test_parallel_failed.piff')
     psf.write(failed_file)
     psf_failed = piff.read(failed_file)

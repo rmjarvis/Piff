@@ -730,7 +730,7 @@ class RomanOpticsPSF(PSF):
         return self.interp.property_names
 
     @classmethod
-    def parseKwargs(cls, config, base, logger):
+    def parseKwargs(cls, config, base, logger, chipnums=None):
         opt = {
             'filter_name': str,
             'chisq_thresh': float,

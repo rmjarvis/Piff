@@ -543,7 +543,7 @@ def test_singlechip_cache():
 
         # Chip 2 has no stars, so its fit fails while the other chips still succeed.
         # Completed fits must not keep the large optical grids alive across SCAs.
-        psf = piff.PSF.process(config)
+        psf = piff.PSF.process(config, chipnums=list(wcs))
         psf.set_context(wcs, bandpass=bandpass)
         psf.fit(objects)
         assert psf.psf_by_chip[2] is None

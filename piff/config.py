@@ -221,7 +221,7 @@ def process(config, logger=None):
     objects, wcs, pointing, bandpass = Input.process(config['input'], config, logger=logger)
     stars = Select.process(config.get('select',{}), objects, config, logger=logger)
 
-    psf = PSF.process(config['psf'], config, logger=logger)
+    psf = PSF.process(config['psf'], config, logger=logger, chipnums=list(wcs))
     psf.set_context(wcs, pointing, bandpass)
     psf.fit(stars, logger=logger)
 

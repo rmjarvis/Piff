@@ -931,9 +931,12 @@ def test_psf():
         'interp': {'type': 'Mean'},
         'nproc': '$1 + 1',
     }
-    psf = piff.PSF.process(config, base)
+    psf = piff.PSF.process(config, base, chipnums=[1])
     assert isinstance(psf, piff.SingleChipPSF)
     assert psf.nproc == 2
+    assert isinstance(psf.psf_by_chip[1].model, piff.Gaussian)
+    assert psf.psf_by_chip[1].model._fastfit is True
+
 
 @timer
 def test_load_images():
