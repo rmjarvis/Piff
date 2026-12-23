@@ -115,9 +115,9 @@ otherwise-exact degeneracy between a constant pedestal in the decoded PSF and th
 trained variant; checkpoints written before the flag existed load as
 ``zero_floor=False``, reproducing their training-time behavior.
 
-The zero floor has a cost: the decoded PSF loses the level that its wings have at the
-edge of the stamp, and comes out narrower than the stars when the PSF is broad compared
-with the stamp.  The alternative is ``zero_floor: false`` with ``background_ridge`` > 0,
+The zero floor has a cost: the decoded PSF loses the level that its wings still have in
+the corners of the stamp, and comes out narrower than the stars when the PSF is broad
+compared with the stamp.  The alternative is ``zero_floor: false`` with ``background_ridge`` > 0,
 which adds ``background_ridge * mean[(Npix*b)^2]`` to the weighted loss.  Among the
 degenerate solutions, the network then prefers the one with the smallest fitted
 backgrounds: the part of the pedestal that is predictable from the PSF stays in the PSF,

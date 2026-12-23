@@ -153,8 +153,9 @@ class AIPSF(Model):
         self.grid_size = self.net.grid_size
         self.latent_dim = self.net.latent_dim
         # Whether the decoder returns the PSF centered on the central pixel (see the
-        # class notes).
-        self.centered = self.net.centered
+        # class notes).  Not to be confused with _centered, which tells Piff that
+        # this model does not fit the centroid of the stars.
+        self.decoder_centered = self.net.centered
         self.set_num(None)
 
     def __setstate__(self, state):
@@ -168,7 +169,7 @@ class AIPSF(Model):
         # Objects pickled before the latent_errors option existed.
         self.__dict__.setdefault('latent_errors', 'none')
         # Objects pickled before the centered flag existed.
-        self.__dict__.setdefault('centered', False)
+        self.__dict__.setdefault('decoder_centered', False)
 
     def _check_stamp(self, star):
         """Check that the star stamp is usable by the network and return it with its flux.

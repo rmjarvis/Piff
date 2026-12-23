@@ -339,29 +339,40 @@ def test_fit_background():
                                                   mode='normalized')
     assert not b.requires_grad
 
-    # A model that returns the true profile plus a pedestal fits the data
-    # exactly whatever the pedestal (the nuisance fit compensates), so the chi2
-    # loss is blind to it; the penalty is not, and its gradient lowers the
-    # pedestal.
-    data_c = make_training_dict(nstars=16, noise=1.e-4, sigma=0.5)
+    # A model that returns the true profile plus a pedestal c fits the data
+    # whatever the pedestal (the nuisance fit compensates with b = -c), so the
+    # chi2 loss is blind to it.  The penalty is not: mean[(Npix*b)^2] = (Npix*c)^2,
+    # of gradient 2*Npix^2*c with respect to the pedestal.
+    data_c = make_training_dict(nstars=16, noise=1.e-2, sigma=0.5)
     train_loader, val_loader = piff.aimodels.create_dataloaders(
         data_c, batch_size=16, val_fraction=0.25, seed=42, num_workers=0, use_weights=True)
     truth = torch.from_numpy(data_c['12345_0_r_0']['starPiff']).float()
 
-    def pedestal_after_one_step(ridge):
-        model = FixedProfileModel(truth, centered=True, pedestal=1.e-4)
+    pedestal = 1.e-4
+    model = FixedProfileModel(truth, centered=True, pedestal=pedestal)
+    batch = next(iter(train_loader))
+    a, b = piff.aimodels.fit_amplitude_background(model(batch['star']), batch['star'],
+                                                  batch['weight'], detach=False)
+    ((n_pix*b)**2).mean().backward()
+    print('gradient of the penalty: ', model.pedestal.grad.item(),
+          ', expected ', 2.*n_pix**2*pedestal)
+    np.testing.assert_allclose(model.pedestal.grad.item(), 2.*n_pix**2*pedestal, rtol=0.05)
+
+    # So one training step with the penalty lowers the pedestal.
+    def train_one_epoch(ridge):
+        model = FixedProfileModel(truth, centered=True, pedestal=pedestal)
+        pedestal_init = model.pedestal.item()
         history = piff.aimodels.train_autoencoder(
             model, train_loader, val_loader, epochs=1, initial_lr=1.e-6, device='cpu',
             use_weights=True, fit_background=True, fit_background_mode='free',
             background_ridge=ridge,
             checkpoint_file=os.path.join('output', 'test_aipsf_ridge.pth'))
-        return model.pedestal.item(), history
+        return model.pedestal.item() - pedestal_init, history
 
-    pedestal0, history0 = pedestal_after_one_step(0.)
-    pedestal1, history1 = pedestal_after_one_step(100.)
-    print('pedestal after one step: ridge=0 -> %r, ridge=100 -> %r' % (pedestal0, pedestal1))
-    assert pedestal1 < 1.e-4
-    assert pedestal1 < pedestal0
+    _, history0 = train_one_epoch(0.)
+    step, history1 = train_one_epoch(100.)
+    print('change of the pedestal after one step with the penalty: ', step)
+    assert step < 0.
     # The recorded loss is the chi2 only, without the penalty.
     np.testing.assert_allclose(history1['loss_ae_train'][0], history0['loss_ae_train'][0],
                                rtol=1.e-3)
@@ -418,7 +429,6 @@ def test_shift_stamps():
                                galsim.Quintic().xval(x), rtol=0, atol=1.e-12)
 
     # Two blobs, so that neither the two axes nor the two signs can be mixed up.
-    rng = np.random.RandomState(1234)
     n = GRID_SIZE
     yy, xx = np.mgrid[:n, :n] - n//2
     stamps = np.array([np.exp(-0.5*((xx - x0)**2 + (yy - y0)**2)/s**2)
@@ -517,7 +527,7 @@ def test_train_centered():
         checkpoint_file=checkpoint_file)
     assert np.all(np.isfinite(history['loss_ae_train']))
     assert piff.aimodels.load_autoencoder(checkpoint_file).centered is True
-    assert piff.AIPSF(scale=0.26, model_file=checkpoint_file).centered is True
+    assert piff.AIPSF(scale=0.26, model_file=checkpoint_file).decoder_centered is True
 
     # A centered network cannot be trained on data without star positions ...
     data_nopos = make_training_dict(nstars=20, with_positions=False)
@@ -547,7 +557,7 @@ def test_train_centered():
     # The in-memory training data are not copied into the record of the training.
     assert net.training_config['input']['file_name'] == '<in-memory data>'
     assert net.training_config['model']['centered'] is False
-    assert piff.AIPSF(scale=0.26, model_file=checkpoint_file).centered is False
+    assert piff.AIPSF(scale=0.26, model_file=checkpoint_file).decoder_centered is False
 
 
 @requires_torch
@@ -602,6 +612,20 @@ def test_train_config():
     assert net.training_config['model']['latent_dim'] == 4
     assert net.training_config['training']['epochs'] == 2
     assert net.training_config['input']['file_name'] == split_dir
+    # Defaults that applied are recorded with the value used.
+    assert net.training_config['model']['centered'] is True
+    assert net.training_config['training']['use_weights'] is False
+    assert net.training_config['training']['background_ridge'] == 0.
+
+    # A record with numpy scalars is stored as plain numbers, so the checkpoint
+    # still loads.
+    config['training']['initial_lr'] = np.float64(1.e-3)
+    config['training']['epochs'] = np.int64(1)
+    piff.aimodels.train(config)
+    net = piff.aimodels.load_autoencoder(checkpoint_file)
+    assert type(net.training_config['training']['initial_lr']) is float
+    assert type(net.training_config['training']['epochs']) is int
+    config['training']['epochs'] = 2
 
     # Config validation errors.
     with np.testing.assert_raises(ValueError):

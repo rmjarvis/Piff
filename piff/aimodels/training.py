@@ -252,7 +252,15 @@ def fit_amplitude_background(profile, star, weight, mode='free', detach=True):
 
     :returns: (a, b), tensors of shape (B,).
     """
-    p = profile.detach() if detach else profile
+    # The solve is done in double precision.  In single precision, the rounding
+    # error on (a, b) is small compared with (a, b), but with weights as large as
+    # those of bright stars it gives the loss a spurious gradient along the
+    # direction of a constant pedestal of the profile, along which the true
+    # gradient is zero.
+    dtype = profile.dtype
+    p = (profile.detach() if detach else profile).double()
+    star = star.double()
+    weight = weight.double()
     dims = (1, 2, 3)
     if mode == 'free':
         S_w = weight.sum(dim=dims)
@@ -273,7 +281,7 @@ def fit_amplitude_background(profile, star, weight, mode='free', detach=True):
         a = S - n_pix * b
     else:
         raise ValueError("mode must be 'free' or 'normalized'; got %r" % (mode,))
-    return a, b
+    return a.to(dtype), b.to(dtype)
 
 
 def train_autoencoder(model, train_loader, val_loader, epochs=10, initial_lr=1e-3,
@@ -302,25 +310,28 @@ def train_autoencoder(model, train_loader, val_loader, epochs=10, initial_lr=1e-
     With fit_background=True, the per-star model is a * psf + b, where psf is
     the decoded stamp and the amplitude a and constant background b are nuisance
     parameters solved analytically per star (a 2x2 weighted linear system) at
-    the current network weights, re-evaluated at every step.  The solve is
-    detached from the graph: at the (a, b) optimum the gradient with respect to
-    the network equals the fixed-(a, b) gradient (envelope theorem).  This
+    the current network weights, re-evaluated at every step.  In the model
+    a * psf + b, (a, b) are detached from the graph: at the (a, b) optimum the
+    gradient with respect to the network equals the fixed-(a, b) gradient
+    (envelope theorem).  This
     absorbs local background over/under-subtraction, which the strictly
     positive SpatialSoftmax output cannot represent (an over-subtracted
     background gives negative wing pixels).
 
     The nuisance fit leaves a degeneracy: a constant pedestal can be moved
     between the decoded stamp and b at no cost.  Two options break it.  The
-    ZeroFloor projection of the network (zero_floor=True) forces the pedestal
-    of the decoded stamp to zero, so the PSF loses the wing level that reaches
-    the edge of the stamp, and comes out narrower than the stars when the PSF
-    is broad.  Alternatively, with zero_floor=False and background_ridge > 0,
+    ZeroFloor projection of the network (zero_floor=True) forces the minimum
+    of the decoded stamp to zero, so the PSF loses the level that its wings
+    still have in the corners of the stamp, and comes out narrower than the
+    stars when the PSF is broad compared with the stamp.  Alternatively, with
+    zero_floor=False and background_ridge > 0,
     the term background_ridge * mean[(Npix * b)^2] is added to the loss
     (Npix * b is the fraction of the stamp flux in the fitted background): among
     the degenerate solutions, the network then prefers the one with the smallest
     backgrounds, i.e. the part of the pedestal that is predictable from the PSF
     goes to the PSF, and b keeps the star-to-star background errors.  This term
-    requires use_weights=True, and (a, b) are then not detached.
+    requires use_weights=True; inside it, b keeps its dependence on the decoded
+    stamp (it stays detached in a * psf + b).
 
     If the model is centered (``model.centered`` is True), the decoded stamp is
     the PSF centered on the central pixel, and it is shifted to the sub-pixel
@@ -533,8 +544,12 @@ def _plain_config(obj):
         return {str(key): _plain_config(value) for key, value in obj.items()}
     if isinstance(obj, (list, tuple)):
         return [_plain_config(value) for value in obj]
-    if obj is None or isinstance(obj, (bool, int, float, str)):
+    if obj is None or isinstance(obj, bool):
         return obj
+    # (numpy.float64 and numpy.str_ are subclasses of float and str.)
+    for plain_type in (int, float, str):
+        if isinstance(obj, plain_type):
+            return plain_type(obj)
     if getattr(obj, 'ndim', None) == 0 and hasattr(obj, 'item'):
         return _plain_config(obj.item())
     return '<%s>' % type(obj).__name__
@@ -652,31 +667,41 @@ def train(config, logger=None):
                    model.grid_size, model.latent_dim, model.hidden_channels,
                    model.zero_floor, model.latent_norm, model.centered, n_params)
 
-    # The record of the training kept in the checkpoint.  (The training data may
-    # be given as an in-memory dict instead of a file name; it is not recorded.)
-    record = {key: dict(config[key]) for key in ('input', 'model', 'training', 'output')
-              if key in config}
-    if not isinstance(record['input']['file_name'], str):
-        record['input']['file_name'] = '<in-memory data>'
-    record = _plain_config(record)
-
-    history = train_autoencoder(
-        model, train_loader, val_loader,
+    train_kwargs = dict(
         epochs=training_config.get('epochs', 10),
-        initial_lr=training_config.get('initial_lr', 1e-3),
+        initial_lr=float(training_config.get('initial_lr', 1e-3)),
         device=training_config.get('device', None),
         scheduler_on_plateau=training_config.get('scheduler_on_plateau', False),
         use_weights=use_weights,
         fit_background=training_config.get('fit_background', False),
         fit_background_mode=training_config.get('fit_background_mode', 'free'),
-        background_ridge=training_config.get('background_ridge', 0.),
-        scheduler_factor=training_config.get('scheduler_factor', 0.1),
+        background_ridge=float(training_config.get('background_ridge', 0.)),
+        scheduler_factor=float(training_config.get('scheduler_factor', 0.1)),
         scheduler_patience=training_config.get('scheduler_patience', 10),
-        scheduler_threshold=training_config.get('scheduler_threshold', 1e-4),
-        scheduler_min_lr=training_config.get('scheduler_min_lr', 1e-6),
+        scheduler_threshold=float(training_config.get('scheduler_threshold', 1e-4)),
+        scheduler_min_lr=float(training_config.get('scheduler_min_lr', 1e-6)))
+
+    # The record of the training kept in the checkpoint: the config as given,
+    # completed with the values actually used where a default applied.  (The
+    # training data may be given as an in-memory dict instead of a file name; it
+    # is not recorded.)
+    record = {key: dict(config[key]) for key in ('input', 'model', 'training', 'output')
+              if key in config}
+    if not isinstance(record['input']['file_name'], str):
+        record['input']['file_name'] = '<in-memory data>'
+    record.setdefault('model', {}).update(
+        type=model_type, grid_size=model.grid_size, latent_dim=model.latent_dim,
+        hidden_channels=model.hidden_channels, zero_floor=model.zero_floor,
+        latent_norm=model.latent_norm, centered=model.centered)
+    record.setdefault('training', {}).update(train_kwargs)
+    record = _plain_config(record)
+
+    history = train_autoencoder(
+        model, train_loader, val_loader,
         checkpoint_file=output_config['file_name'],
         training_config=record,
-        logger=logger)
+        logger=logger,
+        **train_kwargs)
 
     if 'history_file' in output_config:
         with open(output_config['history_file'], 'wb') as f:

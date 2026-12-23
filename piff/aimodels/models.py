@@ -142,8 +142,8 @@ def shift_stamps(stamps, dx, dy):
     ix = torch.arange(nx, dtype=stamps.dtype, device=stamps.device)
     iy = torch.arange(ny, dtype=stamps.dtype, device=stamps.device)
     # Interpolation matrices, shape (B, N_out, N_in): W[b, i, j] = K(i - j - d_b)
-    wx = _quintic(ix.view(1, -1, 1) - ix.view(1, 1, -1) - dx.to(stamps.dtype).view(-1, 1, 1))
-    wy = _quintic(iy.view(1, -1, 1) - iy.view(1, 1, -1) - dy.to(stamps.dtype).view(-1, 1, 1))
+    wx = _quintic(ix.view(1, -1, 1) - ix.view(1, 1, -1) - dx.to(stamps).view(-1, 1, 1))
+    wy = _quintic(iy.view(1, -1, 1) - iy.view(1, 1, -1) - dy.to(stamps).view(-1, 1, 1))
     return torch.einsum('bij,bcjk,blk->bcil', wy, stamps, wx)
 
 
@@ -209,6 +209,9 @@ class Conv2dAutoEncoder(nn.Module):
         self.zero_floor = zero_floor
         self.latent_norm = latent_norm
         self.centered = centered
+        # A record of how the network was trained, set by load_autoencoder if
+        # the checkpoint holds one.
+        self.training_config = None
 
         # Spatial sizes after the two stride-2 downsampling stages:
         #   down1: Conv2d(k=3, s=2, p=0):  n -> (n-1)/2      (n odd)
@@ -332,7 +335,7 @@ def save_checkpoint(model, file_name, training_config=None):
         'hidden_channels': model.hidden_channels,
         'zero_floor': model.zero_floor,
         'latent_norm': model.latent_norm,
-        'centered': model.centered,
+        'centered': getattr(model, 'centered', False),
         'model_type': 'Conv2dAutoEncoder',
         'piff_version': __version__,
     }
