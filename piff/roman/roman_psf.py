@@ -788,6 +788,9 @@ class RomanOpticsPSF(PSF):
 
     def clear_cache(self):
         self.model.clear_cache()
+        # GalSim retains pupil-plane arrays in a process-wide aperture cache, even
+        # after the sample profiles have been discarded. Release them between SCAs.
+        galsim.roman.roman_psfs._make_aperture.clear()
 
     def initialize_params(self, stars, logger=None, default_init=None):
         nremoved = 0

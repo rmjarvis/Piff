@@ -27,12 +27,14 @@ from .util import make_dtype, adjust_value, run_multi
 # Used by SingleChipPSF.fit
 def single_chip_run(chipnum, psf_chip, stars_chip, convert_funcs, draw_method, logger):
     logger.info("Building solution for chip %s with %d stars", chipnum, len(stars_chip))
-    psf_chip.fit(stars_chip, logger=logger, convert_funcs=convert_funcs, draw_method=draw_method)
-
-    # Roman optical grids can retain gigabytes of FFT intermediates per chip.
-    # Keep the fitted solution, but release these grids before fitting another chip
-    # or returning the result through a multiprocessing pipe.
-    psf_chip.clear_cache()
+    try:
+        psf_chip.fit(stars_chip, logger=logger, convert_funcs=convert_funcs,
+                     draw_method=draw_method)
+    finally:
+        # Roman optical grids can retain gigabytes of FFT intermediates per chip.
+        # Release these grids before fitting another chip or returning the result
+        # through a multiprocessing pipe, including when a fit fails.
+        psf_chip.clear_cache()
     return psf_chip
 
 class SingleChipPSF(PSF):
