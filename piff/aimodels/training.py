@@ -38,6 +38,12 @@ Such files are produced per (visit, detector, band) by the training-sample
 collection in the LSST meas_extensions_piff package.  `load_training_data`
 accepts either a single merged pickle file or a directory of such files.
 
+A training set that is too large to hold in memory as such a dict can be
+converted once, with `convert_training_data`, into a directory of numpy array
+files (star.npy, weight.npy, star_piff.npy, offset.npy).  The training then
+reads the arrays through memory maps, one batch at a time, so its memory use
+does not depend on the size of the training set.
+
 This module requires PyTorch, which is an optional dependency of Piff.
 """
 
@@ -46,6 +52,7 @@ import glob
 import math
 import pickle
 
+import numpy as np
 import torch
 import torch.nn as nn
 from torch.utils.data import Dataset, DataLoader, default_collate, random_split
@@ -73,6 +80,10 @@ class PSFDataset(Dataset):
     one Python call and several small allocations per star, and worker
     processes share the tensors.  For a training set of millions of stars this
     is what sets the duration of an epoch.
+
+    A dataset can also be built with `PSFDataset.from_directory` from a
+    directory of array files written by `convert_training_data`.  The arrays
+    then stay on disk and each batch is read through memory maps.
 
     :param data_dict:   A dict mapping star_id -> star record (see module docstring).
     :param use_weights: Whether to include the per-pixel weight maps (inverse
@@ -122,16 +133,136 @@ class PSFDataset(Dataset):
                 x, y = float(entry['xCCD']), float(entry['yCCD'])
                 self.offset[i, 0] = x - math.floor(x + 0.5)
                 self.offset[i, 1] = y - math.floor(y + 0.5)
+        self.directory = None
+        self._n = n
+
+    @classmethod
+    def from_directory(cls, directory, use_weights=False, use_offsets=None,
+                       use_star_piff=None, transform=None):
+        """Build a dataset that reads the stamps from a directory of array files
+        written by `convert_training_data`, through memory maps.
+
+        The items and batches are the same as those of a dataset built from the
+        dict of records, but only the stars of the current batch are in memory.
+        The star ids are not loaded (the `ids` attribute is None); they are the
+        lines of the file ids.txt of the directory, in the order of the arrays.
+
+        :param directory:       The directory with the array files.
+        :param use_weights:     Whether to include the per-pixel weight maps in
+                                the samples. [default: False]
+        :param use_offsets:     Whether to include the sub-pixel offsets of the
+                                stars in the samples.  If None, they are included
+                                when the directory has them. [default: None]
+        :param use_star_piff:   Whether to include the reference PSF model stamps
+                                ('star_piff') in the samples.  If None, they are
+                                included when the directory has them.  They only
+                                serve the diagnostic baseline loss, so the file
+                                may be left out of a copy of the directory.
+                                [default: None]
+        :param transform:       An optional callable to apply to each sample.
+                                [default: None]
+
+        :returns: a PSFDataset.
+        """
+        if not is_array_directory(directory):
+            raise ValueError("%s is not a directory of training arrays (no %s file)" % (
+                             directory, _ARRAY_FILES['star']))
+
+        def has(key):
+            return os.path.isfile(os.path.join(directory, _ARRAY_FILES[key]))
+
+        if use_offsets is None:
+            use_offsets = has('offset')
+        if use_star_piff is None:
+            use_star_piff = has('star_piff')
+        if use_weights and not has('weight'):
+            raise ValueError(
+                "use_weights=True, but the training data in %s has no weight maps." % directory)
+        if use_offsets and not has('offset'):
+            raise ValueError(
+                "use_offsets=True, but the training data in %s has no star offsets.  "
+                "They are required to train a centered autoencoder; use centered=False "
+                "to train without them." % directory)
+        if use_star_piff and not has('star_piff'):
+            raise ValueError(
+                "use_star_piff=True, but the training data in %s has no reference PSF "
+                "model stamps." % directory)
+
+        self = cls.__new__(cls)
+        self.ids = None
+        self.use_weights = use_weights
+        self.use_offsets = use_offsets
+        self.transform = transform
+        self.directory = directory
+        self._keys = ['star']
+        if use_star_piff:
+            self._keys.append('star_piff')
+        if use_weights:
+            self._keys.append('weight')
+        if use_offsets:
+            self._keys.append('offset')
+        self._arrays = None
+        n = None
+        for key, array in self._open().items():
+            if n is None:
+                n = len(array)
+            elif len(array) != n:
+                raise ValueError("The arrays of %s do not have the same length (%s: %d, "
+                                 "star: %d)" % (directory, key, len(array), n))
+        self._n = n
+        return self
+
+    def _open(self):
+        # The memory maps are opened in each process that uses the dataset
+        # (they are dropped when the dataset is pickled for a worker process).
+        if self._arrays is None:
+            self._arrays = {
+                key: np.load(os.path.join(self.directory, _ARRAY_FILES[key]), mmap_mode='r')
+                for key in self._keys
+            }
+        return self._arrays
+
+    def __getstate__(self):
+        state = self.__dict__.copy()
+        if state.get('directory') is not None:
+            state['_arrays'] = None
+        return state
 
     def __len__(self):
-        return len(self.ids)
+        return self._n
 
     def _get(self, idx):
+        if self.directory is not None:
+            return self._get_from_files(idx)
         sample = {'star': self.star[idx], 'star_piff': self.star_piff[idx]}
         if self.use_weights:
             sample['weight'] = self.weight[idx]
         if self.use_offsets:
             sample['offset'] = self.offset[idx]
+        return sample
+
+    def _get_from_files(self, idx):
+        arrays = self._open()
+        idx = torch.as_tensor(idx).numpy()
+        if idx.ndim == 0:
+            rows = {key: np.array(array[int(idx)]) for key, array in arrays.items()}
+        else:
+            # Read the rows in the order of the file, and give them back in the
+            # order of the request.
+            order = np.argsort(idx, kind='stable')
+            sorted_idx = idx[order]
+            rows = {}
+            for key, array in arrays.items():
+                values = np.empty((len(idx),) + array.shape[1:], dtype=array.dtype)
+                values[order] = array[sorted_idx]
+                rows[key] = values
+        sample = {}
+        for key, values in rows.items():
+            tensor = torch.from_numpy(values)
+            if key != 'offset':
+                # Add the channel dimension: (N, N) -> (1, N, N), or (B, 1, N, N).
+                tensor = tensor.unsqueeze(-3)
+            sample[key] = tensor
         return sample
 
     def __getitem__(self, idx):
@@ -160,6 +291,100 @@ def _collate(batch):
     if isinstance(batch, dict):
         return batch
     return default_collate(batch)
+
+
+_ARRAY_FILES = {
+    'star': 'star.npy',
+    'star_piff': 'star_piff.npy',
+    'weight': 'weight.npy',
+    'offset': 'offset.npy',
+}
+_IDS_FILE = 'ids.txt'
+
+
+def is_array_directory(path):
+    """Return whether path is a directory of training arrays, as written by
+    `convert_training_data`.
+    """
+    return os.path.isfile(os.path.join(str(path), _ARRAY_FILES['star']))
+
+
+def convert_training_data(data, directory, logger=None):
+    """Write PSF training data as a directory of numpy array files.
+
+    The directory gets, with one row per star, in the order of the input:
+
+    - star.npy       float32 (n, N, N), the stamps normalized to sum to 1
+    - star_piff.npy  float32 (n, N, N), the reference PSF model stamps
+    - weight.npy     float32 (n, N, N), the weight maps (if the records have them)
+    - offset.npy     float32 (n, 2), the offsets (dx, dy) of the stars from the
+                     center of the central pixel of their stamp (if the records
+                     have the star positions; see `PSFDataset`)
+    - ids.txt        the star ids, one per line
+
+    Such a directory can be given in place of the pickle files to
+    `create_dataloaders` and to the `trainify` executable.  The stamps are then
+    read through memory maps, so a training needs the memory of a batch, not of
+    the training set.  The split between training and validation stars is the
+    same as with the original data for the same seed.
+
+    The conversion itself holds the dict of records in memory.
+
+    :param data:        A training data dict, a pickle file name, or a directory of
+                        pickle files (see `load_training_data`).
+    :param directory:   The directory to write.  It is created if needed.
+    :param logger:      A logger object for logging progress. [default: None]
+
+    :returns: the number of stars written.
+    """
+    logger = LoggerWrapper(logger)
+    if not isinstance(data, dict):
+        data = load_training_data(data, logger=logger)
+    ids = list(data.keys())
+    if len(ids) == 0:
+        raise ValueError("The training data is empty")
+    first = data[ids[0]]
+    n = len(ids)
+    shape = tuple(first['star'].shape)
+    has_weights = first.get('weight') is not None
+    has_positions = all(key in first for key in ('xCCD', 'yCCD'))
+
+    os.makedirs(directory, exist_ok=True)
+
+    def create(key, row_shape):
+        return np.lib.format.open_memmap(
+            os.path.join(directory, _ARRAY_FILES[key]), mode='w+', dtype=np.float32,
+            shape=(n,) + row_shape)
+
+    star = create('star', shape)
+    star_piff = create('star_piff', shape)
+    weight = create('weight', shape) if has_weights else None
+    offset = create('offset', (2,)) if has_positions else None
+    for i, star_id in enumerate(ids):
+        entry = data[star_id]
+        star[i] = entry['star']
+        star_piff[i] = entry['starPiff']
+        if has_weights:
+            weight[i] = entry['weight']
+        if has_positions:
+            x, y = float(entry['xCCD']), float(entry['yCCD'])
+            offset[i, 0] = x - math.floor(x + 0.5)
+            offset[i, 1] = y - math.floor(y + 0.5)
+    for array in (star, star_piff, weight, offset):
+        if array is not None:
+            array.flush()
+    del star, star_piff, weight, offset
+    # Remove files left by an earlier conversion of data with more columns.
+    for key, present in (('weight', has_weights), ('offset', has_positions)):
+        file_name = os.path.join(directory, _ARRAY_FILES[key])
+        if not present and os.path.isfile(file_name):
+            os.remove(file_name)
+    with open(os.path.join(directory, _IDS_FILE), 'w') as f:
+        for star_id in ids:
+            f.write('%s\n' % (star_id,))
+    logger.warning("Wrote %d stars (weights: %s, offsets: %s) to %s",
+                   n, has_weights, has_positions, directory)
+    return n
 
 
 def load_training_data(path, logger=None):
@@ -207,8 +432,11 @@ def create_dataloaders(data, batch_size=8192, val_fraction=0.1, shuffle=True, se
                        num_workers=4, use_weights=False, use_offsets=None, logger=None):
     """Build training and validation DataLoaders from PSF training data.
 
-    :param data:            A training data dict, a pickle file name, or a directory of
-                            pickle files (see `load_training_data`).
+    :param data:            A training data dict, a pickle file name, a directory of
+                            pickle files (see `load_training_data`), or a directory
+                            of array files written by `convert_training_data`.  In
+                            the last case the stamps stay on disk and are read one
+                            batch at a time.
     :param batch_size:      The batch size. [default: 8192]
     :param val_fraction:    The fraction of the data reserved for validation. [default: 0.1]
     :param shuffle:         Whether to shuffle the training data. [default: True]
@@ -226,10 +454,14 @@ def create_dataloaders(data, batch_size=8192, val_fraction=0.1, shuffle=True, se
     """
     logger = LoggerWrapper(logger)
 
-    if isinstance(data, str):
-        data = load_training_data(data, logger=logger)
-
-    full_ds = PSFDataset(data, use_weights=use_weights, use_offsets=use_offsets)
+    if isinstance(data, str) and is_array_directory(data):
+        full_ds = PSFDataset.from_directory(data, use_weights=use_weights,
+                                            use_offsets=use_offsets)
+        logger.warning("Reading the training data from the array files of %s", data)
+    else:
+        if isinstance(data, str):
+            data = load_training_data(data, logger=logger)
+        full_ds = PSFDataset(data, use_weights=use_weights, use_offsets=use_offsets)
     # The dataset holds its own copy of the stamps; release the dict of records
     # (a no-op for the memory if the caller still holds it).
     del data
@@ -246,16 +478,19 @@ def create_dataloaders(data, batch_size=8192, val_fraction=0.1, shuffle=True, se
     train_ds, val_ds = random_split(full_ds, [n_train, n_val], generator=gen)
 
     persistent = num_workers > 0
+    # Page-locked batches only help the transfer to a CUDA device.
+    pin_memory = torch.cuda.is_available()
     train_loader = DataLoader(train_ds, batch_size=batch_size, shuffle=shuffle,
-                              num_workers=num_workers, pin_memory=True,
+                              num_workers=num_workers, pin_memory=pin_memory,
                               persistent_workers=persistent, collate_fn=_collate)
     val_loader = DataLoader(val_ds, batch_size=batch_size, shuffle=False,
-                            num_workers=num_workers, pin_memory=True,
+                            num_workers=num_workers, pin_memory=pin_memory,
                             persistent_workers=persistent, collate_fn=_collate)
     return train_loader, val_loader
 
 
-def fit_amplitude_background(profile, star, weight, mode='free', detach=True):
+def fit_amplitude_background(profile, star, weight, mode='free', detach=True,
+                             solve_device=None):
     """Solve, per star, for the amplitude and constant background in
     star ~ a * profile + b, by weighted least squares.
 
@@ -294,8 +529,11 @@ def fit_amplitude_background(profile, star, weight, mode='free', detach=True):
     :param mode:        'free' or 'normalized'. [default: 'free']
     :param detach:      Whether to detach the profile from the graph before the
                         solve. [default: True]
+    :param solve_device: The torch device on which to do the solve.  [default: None,
+                        which means the device of profile, or the CPU if that
+                        device has no double precision (Apple's 'mps')]
 
-    :returns: (a, b), tensors of shape (B,).
+    :returns: (a, b), tensors of shape (B,), on the device of profile.
     """
     # The solve is done in double precision.  In single precision, the rounding
     # error on (a, b) is small compared with (a, b), but with weights as large as
@@ -303,9 +541,12 @@ def fit_amplitude_background(profile, star, weight, mode='free', detach=True):
     # direction of a constant pedestal of the profile, along which the true
     # gradient is zero.
     dtype = profile.dtype
-    p = (profile.detach() if detach else profile).double()
-    star = star.double()
-    weight = weight.double()
+    device = profile.device
+    if solve_device is None:
+        solve_device = torch.device('cpu') if device.type == 'mps' else device
+    p = (profile.detach() if detach else profile).to(solve_device).double()
+    star = star.to(solve_device).double()
+    weight = weight.to(solve_device).double()
     dims = (1, 2, 3)
     if mode == 'free':
         S_w = weight.sum(dim=dims)
@@ -326,7 +567,7 @@ def fit_amplitude_background(profile, star, weight, mode='free', detach=True):
         a = S - n_pix * b
     else:
         raise ValueError("mode must be 'free' or 'normalized'; got %r" % (mode,))
-    return a.to(dtype), b.to(dtype)
+    return a.to(dtype).to(device), b.to(dtype).to(device)
 
 
 def train_autoencoder(model, train_loader, val_loader, epochs=10, initial_lr=1e-3,
@@ -401,8 +642,9 @@ def train_autoencoder(model, train_loader, val_loader, epochs=10, initial_lr=1e-
     :param val_loader:              The validation DataLoader.
     :param epochs:                  The number of training epochs. [default: 10]
     :param initial_lr:              The initial learning rate for Adam. [default: 1e-3]
-    :param device:                  The torch device to train on.  [default: None, which
-                                    means use 'cuda' if available, else 'cpu']
+    :param device:                  The torch device to train on, e.g. 'cuda', 'cpu', or
+                                    'mps' (the GPU of Apple silicon).  [default: None,
+                                    which means use 'cuda' if available, else 'cpu']
     :param scheduler_on_plateau:    Whether to use a ReduceLROnPlateau scheduler on the
                                     validation loss. [default: False]
     :param use_weights:             Whether to use the weighted (reduced chi2) loss
@@ -436,7 +678,8 @@ def train_autoencoder(model, train_loader, val_loader, epochs=10, initial_lr=1e-
     :returns: a dict with the per-step loss histories, with keys 'loss_ae_train',
               'loss_ae_val', 'loss_piff_train', 'loss_piff_val'.  The 'loss_ae'
               histories do not include the background_ridge penalty, so they are
-              comparable between trainings.
+              comparable between trainings.  The 'loss_piff' histories are empty
+              if the training data have no reference PSF model stamps.
     """
     logger = LoggerWrapper(logger)
 
@@ -501,19 +744,29 @@ def train_autoencoder(model, train_loader, val_loader, epochs=10, initial_lr=1e-
         # The 'starPiff' baseline is compared as-is (PixelGrid absorbs local
         # background into its model by construction).
         # Returns (loss_ae, penalty, loss_piff); the optimized loss is
-        # loss_ae + penalty.
+        # loss_ae + penalty.  loss_piff is None if the training data have no
+        # 'star_piff' stamps.
+        loss_piff = None
         if use_weights:
             w = batch['weight'].to(device)
             n_good = (w > 0).sum(dim=(1, 2, 3)).clamp(min=1)
             model_ae, penalty = with_nuisance(outputs, inputs, w)
             loss_ae = ((w * (model_ae - inputs)**2).sum(dim=(1, 2, 3)) / n_good).mean()
-            loss_piff = ((w * (target_piff - inputs)**2).sum(dim=(1, 2, 3)) / n_good).mean()
+            if target_piff is not None:
+                loss_piff = ((w * (target_piff - inputs)**2).sum(dim=(1, 2, 3))
+                             / n_good).mean()
         else:
             ones = torch.ones_like(inputs)
             model_ae, penalty = with_nuisance(outputs, inputs, ones)
             loss_ae = criterion(model_ae, inputs) * k
-            loss_piff = criterion(target_piff, inputs) * k
+            if target_piff is not None:
+                loss_piff = criterion(target_piff, inputs) * k
         return loss_ae, penalty, loss_piff
+
+    def piff_stamps(batch):
+        # The reference PSF model stamps of the batch, or None if the training
+        # data have none (they only serve the baseline loss of the history).
+        return batch['star_piff'].to(device) if 'star_piff' in batch else None
 
     if scheduler_on_plateau:
         scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
@@ -535,7 +788,7 @@ def train_autoencoder(model, train_loader, val_loader, epochs=10, initial_lr=1e-
         n_train = 0
         for batch in train_loader:
             inputs = batch['star'].to(device)
-            target_piff = batch['star_piff'].to(device)
+            target_piff = piff_stamps(batch)
 
             optimizer.zero_grad()
             outputs = decode_at_star(inputs, batch)
@@ -544,7 +797,8 @@ def train_autoencoder(model, train_loader, val_loader, epochs=10, initial_lr=1e-
             optimizer.step()
 
             history['loss_ae_train'].append(loss_ae.item())
-            history['loss_piff_train'].append(loss_piff.item())
+            if loss_piff is not None:
+                history['loss_piff_train'].append(loss_piff.item())
             epoch_loss += loss_ae.item() * inputs.size(0)
             n_train += inputs.size(0)
 
@@ -554,14 +808,15 @@ def train_autoencoder(model, train_loader, val_loader, epochs=10, initial_lr=1e-
         with torch.no_grad():
             for batch in val_loader:
                 inputs = batch['star'].to(device)
-                target_piff = batch['star_piff'].to(device)
+                target_piff = piff_stamps(batch)
 
                 outputs = decode_at_star(inputs, batch)
                 loss_ae, _, loss_piff = compute_losses(inputs, outputs, target_piff, batch)
 
                 val_loss_ae += loss_ae.item() * inputs.size(0)
                 history['loss_ae_val'].append(loss_ae.item())
-                history['loss_piff_val'].append(loss_piff.item())
+                if loss_piff is not None:
+                    history['loss_piff_val'].append(loss_piff.item())
 
         val_loss_ae /= len(val_loader.dataset)
         if scheduler_on_plateau:

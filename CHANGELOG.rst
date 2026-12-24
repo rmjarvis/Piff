@@ -34,6 +34,10 @@ New features
   that position.  The flag and the training configuration are recorded in the checkpoint.
 - Added the ``background_ridge`` training option, an alternative to the zero floor of the
   decoder to break the degeneracy between a pedestal of the PSF and the fitted background.
+- Added ``piff.aimodels.convert_training_data``, which writes the AIPSF training data as a
+  directory of numpy array files.  ``trainify`` reads such a directory through memory maps,
+  one batch at a time, so the memory needed by a training no longer grows with the training
+  set.  The training also runs on the GPU of Apple silicon (``device: mps``).
 - Added the ``empirical-2pcf`` optimizer to the GP interpolator (TURBO-GP): the measured
   2D 2-point correlation function is used directly as the kernel, with a fast FFT-based
   solver.  Requires treegp >= 1.5.  New GP options: ``pixel_size``, ``power_threshold``,

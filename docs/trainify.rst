@@ -21,9 +21,10 @@ The configuration file has four fields:
 For example::
 
     input:
-        # Either a single merged pickle file or a directory of pickle files,
+        # Either a single merged pickle file, a directory of pickle files,
         # e.g. as written per (visit, detector, band) by the LSST meas_extensions_piff
-        # training-sample collection.
+        # training-sample collection, or a directory of array files written by
+        # piff.aimodels.convert_training_data (see below).
         file_name: training/
         batch_size: 1024
         val_fraction: 0.05
@@ -130,6 +131,17 @@ improve the validation loss by more than 0.01% still reset the patience counter,
 on slowly-improving runs the learning rate may never drop; increase the threshold
 (e.g. ``1e-3``) and/or lower the patience to make it fire.
 
+The pickle files are loaded in memory as one dict of star records, which for millions of
+stars takes several times the size of the stamps.  A large training set can be converted
+once with :func:`piff.aimodels.convert_training_data` into a directory of numpy array
+files, and that directory given as ``file_name``.  The stamps are then read from disk
+through memory maps, one batch at a time, with the same split between training and
+validation stars, so the training runs on a machine with less memory than the training
+set.  The file ``star_piff.npy`` of the directory only serves the baseline loss of the
+training history and can be left out of a copy.
+
+``device`` may be ``cuda``, ``cpu``, or ``mps`` (the GPU of Apple silicon).
+
 The output checkpoint file stores the network weights along with the architecture
 hyperparameters, so it can be used directly as the ``model_file`` of an :class:`AIPSF`
 model without repeating the architecture configuration.  It also stores the configuration
@@ -146,6 +158,8 @@ The functionality of the trainify executable is also available from python via
 .. autofunction:: piff.aimodels.create_dataloaders
 
 .. autofunction:: piff.aimodels.load_training_data
+
+.. autofunction:: piff.aimodels.convert_training_data
 
 .. autofunction:: piff.aimodels.fit_amplitude_background
 

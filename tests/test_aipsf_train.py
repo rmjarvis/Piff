@@ -696,6 +696,197 @@ def test_train_config():
     assert test_star.image.array.sum() > 0.
 
 
+@requires_torch
+@timer
+def test_array_directory():
+    """Test the training data written as a directory of array files and read
+    through memory maps.
+    """
+    import pickle as pickle_module
+    from piff.aimodels.training import PSFDataset
+
+    out_dir = os.path.join('output', 'aipsf_train_arrays')
+    if os.path.exists(out_dir):
+        shutil.rmtree(out_dir)
+    data = make_training_dict(nstars=40, max_offset=0.4)
+    keys = list(data.keys())
+
+    # The conversion accepts a dict, a pickle file or a directory of pickles.
+    n = piff.aimodels.convert_training_data(data, out_dir)
+    assert n == 40
+    assert piff.aimodels.is_array_directory(out_dir)
+    assert not piff.aimodels.is_array_directory('output')
+    star = np.load(os.path.join(out_dir, 'star.npy'))
+    star_piff = np.load(os.path.join(out_dir, 'star_piff.npy'))
+    weight = np.load(os.path.join(out_dir, 'weight.npy'))
+    offset = np.load(os.path.join(out_dir, 'offset.npy'))
+    assert star.shape == star_piff.shape == weight.shape == (40, GRID_SIZE, GRID_SIZE)
+    assert star.dtype == weight.dtype == offset.dtype == np.float32
+    assert offset.shape == (40, 2)
+    for i, key in enumerate(keys):
+        np.testing.assert_array_equal(star[i], data[key]['star'])
+        np.testing.assert_array_equal(star_piff[i], data[key]['starPiff'])
+        np.testing.assert_array_equal(weight[i], data[key]['weight'])
+    with open(os.path.join(out_dir, 'ids.txt')) as f:
+        assert f.read().split() == keys
+
+    merged_file, split_dir = write_training_files(data, os.path.join('output', 'aipsf_train'))
+    out_dir2 = os.path.join('output', 'aipsf_train_arrays2')
+    piff.aimodels.convert_training_data(merged_file, out_dir2)
+    np.testing.assert_array_equal(np.load(os.path.join(out_dir2, 'star.npy')), star)
+    np.testing.assert_array_equal(np.load(os.path.join(out_dir2, 'offset.npy')), offset)
+
+    # The dataset read from the files gives the same samples and batches as the
+    # dataset built from the records, in the order of the request.
+    ds_mem = PSFDataset(data, use_weights=True, use_offsets=True)
+    ds_dir = PSFDataset.from_directory(out_dir, use_weights=True)
+    assert len(ds_dir) == len(ds_mem) == 40
+    assert ds_dir.use_offsets
+    indices = [17, 3, 39, 0, 3, 21]
+    batch_mem = ds_mem.__getitems__(indices)
+    batch_dir = ds_dir.__getitems__(indices)
+    assert set(batch_dir.keys()) == set(batch_mem.keys()) == {'star', 'star_piff', 'weight',
+                                                                'offset'}
+    for key in batch_mem:
+        assert batch_dir[key].shape == batch_mem[key].shape
+        assert batch_dir[key].dtype == batch_mem[key].dtype
+        np.testing.assert_array_equal(batch_dir[key].numpy(), batch_mem[key].numpy())
+    for key in batch_mem:
+        assert ds_dir[5][key].shape == ds_mem[5][key].shape
+        np.testing.assert_array_equal(ds_dir[5][key].numpy(), ds_mem[5][key].numpy())
+
+    # A pickled dataset (as sent to worker processes) holds the file names, not
+    # the stamps, and reads the same batches.
+    pickled = pickle_module.dumps(ds_dir)
+    assert len(pickled) < star.nbytes // 10
+    ds_copy = pickle_module.loads(pickled)
+    np.testing.assert_array_equal(ds_copy.__getitems__(indices)['star'].numpy(),
+                                  batch_mem['star'].numpy())
+
+    # The dataloaders split and serve the stars in the same way from both.
+    for num_workers in [0, 2]:
+        loaders_mem = piff.aimodels.create_dataloaders(
+            data, batch_size=8, val_fraction=0.25, shuffle=False, seed=7, num_workers=0,
+            use_weights=True)
+        loaders_dir = piff.aimodels.create_dataloaders(
+            out_dir, batch_size=8, val_fraction=0.25, shuffle=False, seed=7,
+            num_workers=num_workers, use_weights=True)
+        for loader_mem, loader_dir in zip(loaders_mem, loaders_dir):
+            assert len(loader_dir.dataset) == len(loader_mem.dataset)
+            nbatch = 0
+            for b_mem, b_dir in zip(loader_mem, loader_dir):
+                for key in b_mem:
+                    np.testing.assert_array_equal(b_dir[key].numpy(), b_mem[key].numpy())
+                nbatch += 1
+            assert nbatch == len(loader_mem)
+
+    # Options that the directory cannot serve are errors.
+    with np.testing.assert_raises(ValueError):
+        PSFDataset.from_directory('output')
+    out_dir3 = os.path.join('output', 'aipsf_train_arrays3')
+    if os.path.exists(out_dir3):
+        shutil.rmtree(out_dir3)
+    piff.aimodels.convert_training_data(
+        make_training_dict(nstars=10, with_weights=False, with_positions=False), out_dir3)
+    assert not os.path.exists(os.path.join(out_dir3, 'weight.npy'))
+    assert not os.path.exists(os.path.join(out_dir3, 'offset.npy'))
+    ds3 = PSFDataset.from_directory(out_dir3)
+    assert not ds3.use_offsets
+    assert set(ds3[0].keys()) == {'star', 'star_piff'}
+    with np.testing.assert_raises(ValueError):
+        PSFDataset.from_directory(out_dir3, use_weights=True)
+    with np.testing.assert_raises(ValueError):
+        PSFDataset.from_directory(out_dir3, use_offsets=True)
+    with np.testing.assert_raises(ValueError):
+        piff.aimodels.convert_training_data({}, out_dir3)
+
+    # The reference PSF model stamps are optional: without them the training
+    # runs and the baseline loss histories are empty.
+    os.remove(os.path.join(out_dir, 'star_piff.npy'))
+    with np.testing.assert_raises(ValueError):
+        PSFDataset.from_directory(out_dir, use_star_piff=True)
+    assert set(PSFDataset.from_directory(out_dir, use_weights=True)[0].keys()) == {
+        'star', 'weight', 'offset'}
+    checkpoint_file = os.path.join('output', 'test_aipsf_trained_arrays.pth')
+    config = {
+        'input': {'file_name': out_dir, 'batch_size': 8, 'val_fraction': 0.25, 'seed': 7,
+                  'num_workers': 0},
+        'model': {'grid_size': GRID_SIZE, 'latent_dim': 4, 'hidden_channels': 2,
+                  'zero_floor': False, 'centered': True},
+        'training': {'epochs': 2, 'use_weights': True, 'fit_background': True,
+                     'fit_background_mode': 'normalized', 'background_ridge': 1.,
+                     'device': 'cpu'},
+        'output': {'file_name': checkpoint_file},
+    }
+    torch.manual_seed(1234)
+    history = piff.aimodels.train(config)
+    assert len(history['loss_ae_train']) == 2 * 4
+    assert len(history['loss_ae_val']) == 2 * 2
+    assert np.all(np.isfinite(history['loss_ae_train']))
+    assert history['loss_piff_train'] == []
+    assert history['loss_piff_val'] == []
+    net = piff.aimodels.load_autoencoder(checkpoint_file)
+    assert net.centered
+    assert net.training_config['input']['file_name'] == out_dir
+
+    # The same training from the records gives the same losses.
+    config2 = dict(config, input=dict(config['input'], file_name=merged_file))
+    torch.manual_seed(1234)
+    history2 = piff.aimodels.train(config2)
+    np.testing.assert_allclose(history2['loss_ae_train'], history['loss_ae_train'], rtol=1.e-6)
+    np.testing.assert_allclose(history2['loss_ae_val'], history['loss_ae_val'], rtol=1.e-6)
+    assert len(history2['loss_piff_train']) == 2 * 4
+
+
+@requires_torch
+@timer
+def test_solve_device():
+    """Test that the nuisance fit done on another device than the one of the
+    stamps (the route taken on devices without double precision) gives the same
+    values and the same gradients.
+    """
+    from piff.aimodels.training import fit_amplitude_background
+
+    torch.manual_seed(5)
+    data = make_training_dict(nstars=12, pedestal=2.)
+    ds = piff.aimodels.PSFDataset(data, use_weights=True)
+    batch = ds.__getitems__(list(range(12)))
+    star, weight = batch['star'], batch['weight']
+    for mode in ['free', 'normalized']:
+        for detach in [True, False]:
+            results = []
+            for solve_device in [None, 'cpu', torch.device('cpu')]:
+                profile = batch['star_piff'].clone().requires_grad_(True)
+                a, b = fit_amplitude_background(profile, star, weight, mode=mode,
+                                                detach=detach, solve_device=solve_device)
+                assert a.dtype == b.dtype == profile.dtype
+                assert a.device == b.device == profile.device
+                if detach:
+                    assert not a.requires_grad
+                    grad = None
+                else:
+                    (b**2).sum().backward()
+                    grad = profile.grad.numpy().copy()
+                results.append((a.detach().numpy(), b.detach().numpy(), grad))
+            for a, b, grad in results[1:]:
+                np.testing.assert_array_equal(a, results[0][0])
+                np.testing.assert_array_equal(b, results[0][1])
+                if grad is not None:
+                    np.testing.assert_array_equal(grad, results[0][2])
+
+    # On the GPU of Apple silicon, which has no double precision, the fit is done
+    # on the CPU and agrees with the fit of the same stamps held on the CPU.
+    if torch.backends.mps.is_available():
+        profile = batch['star_piff']
+        for mode in ['free', 'normalized']:
+            a_cpu, b_cpu = fit_amplitude_background(profile, star, weight, mode=mode)
+            a_mps, b_mps = fit_amplitude_background(profile.to('mps'), star.to('mps'),
+                                                    weight.to('mps'), mode=mode)
+            assert a_mps.device.type == 'mps'
+            np.testing.assert_array_equal(a_mps.cpu().numpy(), a_cpu.numpy())
+            np.testing.assert_array_equal(b_mps.cpu().numpy(), b_cpu.numpy())
+
+
 if __name__ == '__main__':
     if torch is None:
         print('torch is not installed.  Skipping all aipsf training tests.')
@@ -707,3 +898,5 @@ if __name__ == '__main__':
         test_shift_stamps()
         test_train_centered()
         test_train_config()
+        test_array_directory()
+        test_solve_device()

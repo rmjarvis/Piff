@@ -27,7 +27,8 @@ _model_attrs = ('Conv2dAutoEncoder', 'ResidualBlockConv', 'SpatialSoftmax',
 # Note: these live in the `training` submodule; it is not called `train` so
 # that the submodule, once imported, does not shadow the train() function as
 # the `train` attribute of this package.
-_train_attrs = ('PSFDataset', 'load_training_data', 'create_dataloaders',
+_train_attrs = ('PSFDataset', 'load_training_data', 'convert_training_data',
+                'is_array_directory', 'create_dataloaders',
                 'fit_amplitude_background', 'train_autoencoder', 'train')
 
 def __getattr__(name):
