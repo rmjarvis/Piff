@@ -19,26 +19,22 @@
 import numpy as np
 import copy
 import galsim
+import warnings
 
 from .psf import PSF
 from .util import make_dtype, adjust_value, run_multi
 
 # Used by SingleChipPSF.fit
-def single_chip_run(chipnum, single_psf, stars, wcs, convert_funcs, draw_method, logger):
-    # Make a copy of single_psf for each chip
-    psf_chip = copy.deepcopy(single_psf)
-
-    # Break the list of stars up into a list for each chip
-    stars_chip = [ s for s in stars if s['chipnum'] == chipnum ]
-
-    # Set the wcs correctly for this chip
-    wcs_chip = { chipnum : wcs[chipnum] }
-    psf_chip.set_context(wcs_chip)
-
-    # Run the psf_chip fit function using this stars and wcs (and the same pointing)
+def single_chip_run(chipnum, psf_chip, stars_chip, convert_funcs, draw_method, logger):
     logger.info("Building solution for chip %s with %d stars", chipnum, len(stars_chip))
-    psf_chip.fit(stars_chip, logger=logger, convert_funcs=convert_funcs, draw_method=draw_method)
-
+    try:
+        psf_chip.fit(stars_chip, logger=logger, convert_funcs=convert_funcs,
+                     draw_method=draw_method)
+    finally:
+        # Roman optical grids can retain gigabytes of FFT intermediates per chip.
+        # Release these grids before fitting another chip or returning the result
+        # through a multiprocessing pipe, including when a fit fails.
+        psf_chip.clear_cache()
     return psf_chip
 
 class SingleChipPSF(PSF):
@@ -46,72 +42,95 @@ class SingleChipPSF(PSF):
 
     Use type name "SingleChip" in a config field to use this psf type.
 
-    :param single_psf:  A PSF instance to use for the PSF solution on each chip.
-                        (This will be turned into nchips copies of the provided object.)
+    The config dict can use parsed values that use ``image_num`` which runs from
+    0 to n_chip-1 if any configuration parameters should change for different chips.
+
+    :param psf_by_chip: A dictionary of PSF instances keyed by chipnum.
     :param nproc:       How many multiprocessing processes to use for running multiple
                         chips at once. [default: 1]
     """
     _type_name = 'SingleChip'
 
-    def __init__(self, single_psf, nproc=1):
-        self.single_psf = single_psf
+    def __init__(self, psf_by_chip=None, nproc=1, *, single_psf=None):
+        # The old name was single_psf. Use that if the user provided it or got it from a read.
+        # This makes sure older .piff files before the name change remain readable.
+        if psf_by_chip is None:
+            psf_by_chip = single_psf
+            if psf_by_chip is None:
+                raise TypeError("psf_by_chip is required for SingleChipPSF")
+        self.single_psf = None
+        if isinstance(psf_by_chip, dict):
+            self.psf_by_chip = psf_by_chip.copy()
+        else:
+            # The other normal case is psf_by_chip=0, awaiting _finish_read.
+            self.psf_by_chip = {}
+            if psf_by_chip != 0:
+                # But if not, then this is the old style where a single PSF was passed.
+                # This construction pattern is now deprecated.
+                warnings.warn('Passing a single PSF instance to SingleChipPSF is deprecated. '
+                              'Pass a dictionary keyed by chipnum, e.g. {0: single_psf} '
+                              'for chip 0.', DeprecationWarning, stacklevel=2)
+                self.single_psf = psf_by_chip
         self.nproc = nproc
 
         self.kwargs = {
-            'single_psf': 0,
+            'psf_by_chip': 0,  # This will be resolved by _finish_read
             'nproc' : nproc,
         }
         self.set_num(None)
 
-    def set_num(self, num):
-        """If there are multiple components involved in the fit, set the number to use
-        for this model.
-        """
-        self._num = num
-        if isinstance(self.single_psf, PSF):
-            self.single_psf.set_num(num)
-
     def set_context(self, wcs, pointing=None, bandpass=None):
         super().set_context(wcs, pointing, bandpass)
-        # wcs will be different for each chip.  This will be set in single_chip_run.
-        if isinstance(self.single_psf, PSF):
-            self.single_psf.set_context(None, pointing, bandpass)
-
-    @property
-    def interp_property_names(self):
-        return self.single_psf.interp_property_names
+        if self.single_psf is not None:
+            # Convert the deprecated single-PSF argument once the chip IDs are known.
+            self.psf_by_chip = {chipnum: copy.deepcopy(self.single_psf) for chipnum in wcs}
+            self.single_psf = None
+        for chipnum, chip_wcs in wcs.items():
+            psf = self.psf_by_chip.get(chipnum)
+            if psf is not None:
+                psf.set_context({chipnum: chip_wcs}, self.pointing, self.bandpass)
 
     @classmethod
-    def parseKwargs(cls, config, base, logger):
+    def parseKwargs(cls, config, base, logger, chipnums=None):
         """Parse the psf field of a configuration dict and return the kwargs to use for
         initializing an instance of the class.
 
         :param config:      The psf field of the configuration dict, config['psf']
         :param base:        The base configuration dict.
-        :param logger:      A logger object for logging debug info. [default: None]
+        :param logger:      A logger object for logging debug info.
+        :param chipnums:    A list of chipnums to make PSFs for.
 
         :returns: a kwargs dict to pass to the initializer
         """
         config = config.copy()  # Don't alter the original dict.
         opt = {
             'nproc': int,
-            'single_type': str,
         }
-        ignore = [key for key in config if key not in ('type', 'nproc', 'single_type')]
+        ignore = [key for key in config if key not in ('type', 'nproc')]
         kwargs = galsim.config.GetAllParams(config, base, opt=opt, ignore=ignore)[0]
         config.pop('_get')
-        config.pop('type', None)
         nproc = kwargs.get('nproc', 1)
         config.pop('nproc', None)
 
-        # If there is a "single_type" specified, call that the type for now.
-        config['type'] = kwargs.get('single_type', 'Simple')
-        config.pop('single_type', None)
-
-        # Now the regular PSF process function can process the dict.
-        single_psf = PSF.process(config, base, logger)
-
-        return { 'single_psf' : single_psf, 'nproc' : nproc }
+        # Build the PSF for each chip.
+        # Normally, these are all identical, as the PSF config typically doesn't depend
+        # on image_num. But it's allowed and may be important if there are parameters that
+        # vary by chip, so just build each one independently.
+        config['type'] = config.pop('single_type', 'Simple')
+        psf_by_chip = {}
+        if chipnums is None:
+            warnings.warn("SingleChipPSF.parseKwargs now requires chipnums parameter. "
+                          "Use `chipnums=[0]` if you only have a single chip.",
+                          DeprecationWarning, stacklevel=2)
+            # This will also give a deprecation warning about psf_by_chip being a single PSF,
+            # but it will still work. set_context will convert it to the correct dict.
+            psf_by_chip = PSF.process(config, base, logger)
+        else:
+            for image_num, chipnum in enumerate(chipnums):
+                base['image_num'] = image_num
+                base['index_key'] = 'image_num'
+                psf_by_chip[chipnum] = PSF.process(config, base, logger)
+        return dict(psf_by_chip=psf_by_chip, nproc=nproc)
 
     def fit(self, stars, wcs=None, pointing=None, logger=None, convert_funcs=None,
             draw_method=None):
@@ -134,23 +153,27 @@ class SingleChipPSF(PSF):
         if self.wcs is None:
             logger.error("WARNING: wcs should now be set with set_context before calling fit.")
             self.set_context(wcs, pointing)
-        self.psf_by_chip = {}
 
-        chipnums = list(self.wcs.keys())
-        args = [(chipnum,) for chipnum in chipnums]
-        kwargs = dict(
-            single_psf=self.single_psf,
-            stars=stars,
-            wcs=self.wcs,
-            convert_funcs=convert_funcs,
-            draw_method=draw_method,
-        )
+        args = []
+        chipnums = []
+        for chipnum in self.wcs:
+            psf_chip = self.psf_by_chip.get(chipnum)
+            if psf_chip is None:
+                # This can happen when a previous fit failed for this chip.
+                continue
+            psf_chip.set_num(self._num)
+            stars_chip = [star for star in stars if star['chipnum'] == chipnum]
+            args.append((chipnum, psf_chip, stars_chip))
+            chipnums.append(chipnum)
 
+        if not args:
+            raise RuntimeError("No chip PSFs to fit")
+
+        kwargs = dict(convert_funcs=convert_funcs, draw_method=draw_method)
         output = run_multi(single_chip_run, self.nproc, raise_except=False,
-                           args=args, logger=logger, kwargs=kwargs)
+                           args=args, kwargs=kwargs, logger=logger)
 
-        for chipnum, psf in zip(chipnums, output):
-            self.psf_by_chip[chipnum] = psf
+        self.psf_by_chip = dict(zip(chipnums, output))
 
         # If any chips failed their solution, remove them.
         if any([self.psf_by_chip[c] is None for c in chipnums]):
@@ -164,13 +187,15 @@ class SingleChipPSF(PSF):
 
     @property
     def fit_center(self):
-        """Whether to fit the center of the star in reflux.
+        return any(psf.fit_center for psf in self.psf_by_chip.values() if psf is not None)
 
-        This is generally set in the model specifications.
-        If all component models includes a shift, then this is False.
-        Otherwise it is True.
-        """
-        return self.single_psf.fit_center
+    def reflux(self, star, logger=None):
+        return self.psf_by_chip[star['chipnum']].reflux(star, logger=logger)
+
+    def get_profile(self, x, y, chipnum=None, flux=1.0, logger=None, **kwargs):
+        chipnum = self._check_chipnum(chipnum)
+        return self.psf_by_chip[chipnum].get_profile(x, y, chipnum=chipnum, flux=flux,
+                                                     logger=logger, **kwargs)
 
     def interpolateStar(self, star, inplace=False):
         """Update the star to have the current interpolated fit parameters according to the
@@ -187,19 +212,36 @@ class SingleChipPSF(PSF):
         chipnum = star['chipnum']
         return self.psf_by_chip[chipnum].interpolateStar(star, inplace=inplace)
 
+    def clear_cache(self):
+        for psf in self.psf_by_chip.values():
+            if psf is not None:
+                psf.clear_cache()
+
+    def drawStarList(self, stars):
+        """Draw stars one chip at a time and release rendering caches after each chip.
+
+        Returns model stars in the input order, including when chip IDs are interleaved.
+        """
+        groups = {}
+        for i, star in enumerate(stars):
+            groups.setdefault(star['chipnum'], []).append((i, star))
+        result = [None] * len(stars)
+        for chipnum, group in groups.items():
+            psf = self.psf_by_chip[chipnum]
+            models = psf.drawStarList([star for _, star in group])
+            for (i, _), model in zip(group, models):
+                result[i] = model
+            psf.clear_cache()
+        return result
+
     def _drawStar(self, star):
         if 'chipnum' not in star.data.properties:
             raise ValueError("SingleChip requires the star to have a chipnum property")
         chipnum = star['chipnum']
         return self.psf_by_chip[chipnum]._drawStar(star)
 
-    def _getProfile(self, star):
-        chipnum = star['chipnum']
-        return self.psf_by_chip[chipnum]._getProfile(star)
-
     def _getRawProfile(self, star):
-        chipnum = star['chipnum']
-        return self.psf_by_chip[chipnum]._getRawProfile(star)
+        return self.psf_by_chip[star['chipnum']]._getRawProfile(star)
 
     def _finish_write(self, writer, logger):
         """Finish the writing process with any class-specific steps.
@@ -233,4 +275,3 @@ class SingleChipPSF(PSF):
         self.psf_by_chip = {}
         for chipnum in chipnums:
             self.psf_by_chip[chipnum] = PSF._read(reader, str(chipnum), logger)
-        self.single_psf = self.psf_by_chip[chipnums[0]]

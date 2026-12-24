@@ -48,8 +48,16 @@ class PSF(object):
     flat_bandpass = None
     include_model_centroid = False # Not used anymore. Present for backwards compatibility
 
+    def clear_cache(self):
+        """Release cached rendering intermediates, preserving the fitted PSF solution.
+
+        Subsequent drawing rebuilds any required intermediates. The default does nothing;
+        PSFs with rendering caches and composite PSFs override this method.
+        """
+        pass
+
     @classmethod
-    def process(cls, config, base=None, logger=None):
+    def process(cls, config, base=None, logger=None, chipnums=None):
         """Process the config dict and return a PSF instance.
 
         As the PSF class is an abstract base class, the returned type will in fact be some
@@ -63,7 +71,7 @@ class PSF(object):
         part of the solution yet.  Typically this will be followed by set_context and fit:
 
             >>> stars, wcs, pointing, bandpass = piff.Input.process(config['input'], config)
-            >>> psf = piff.PSF.process(config['psf'], config)
+            >>> psf = piff.PSF.process(config['psf'], config, chipnums=list(wcs))
             >>> psf.set_context(wcs, pointing, bandpass)
             >>> psf.fit(stars)
 
@@ -79,6 +87,8 @@ class PSF(object):
                             appropriate kwargs for building it.
         :param base:        The base configuration dict.
         :param logger:      A logger object for logging debug info. [default: None]
+        :param chipnums:    A list of chipnums to make PSFs for, for PSF types tha need to
+                            do something different for each chip. [default: None]
 
         :returns: a PSF instance of the appropriate type.
         """
@@ -98,7 +108,7 @@ class PSF(object):
         psf_cls = PSF.valid_psf_types[psf_type]
 
         # Read any other kwargs in the psf field
-        kwargs = psf_cls.parseKwargs(config, base, logger)
+        kwargs = psf_cls.parseKwargs(config, base, logger, chipnums=chipnums)
 
         # Build PSF object
         logger.verbose("Building %s",psf_type)
@@ -154,7 +164,7 @@ class PSF(object):
             PSF.valid_psf_types[cls._type_name] = cls
 
     @classmethod
-    def parseKwargs(cls, config, base, logger=None):
+    def parseKwargs(cls, config, base, logger=None, chipnums=None):
         """Parse the psf field of a configuration dict and return the kwargs to use for
         initializing an instance of the class.
 
@@ -164,6 +174,7 @@ class PSF(object):
         :param config:      The psf field of the configuration dict, config['psf']
         :param base:        The base configuration dict.
         :param logger:      A logger object for logging debug info. [default: None]
+        :param chipnums:    Chip IDs in input image order. [default: None]
 
         :returns: a kwargs dict to pass to the initializer
         """

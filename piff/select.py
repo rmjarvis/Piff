@@ -41,8 +41,8 @@ class Select(object):
     # Parameters that derived classes should ignore if they appear in the config dict
     # (since they are handled by the base class).
     base_keys= ['min_snr', 'max_snr_weight', 'size_reject', 'max_pixel_cut', 'reject_where',
-                'max_edge_frac', 'stamp_center_size', 'max_mask_pixels', 'nstars', 'min_sep',
-                'reserve_frac', 'seed']
+                'max_edge_frac', 'stamp_center_size', 'max_mask_pixels', 'min_sep',
+                'reserve_frac', 'nstars', 'nstars_per_chip', 'seed']
 
     _migrate_keys = {
         'max_snr': ('max_snr_weight', '1.7'),
@@ -65,6 +65,7 @@ class Select(object):
             'reject_where': str,
             'reserve_frac': float,
             'nstars': int,
+            'nstars_per_chip': int,
             'seed': int,
         }
         ignore = [key for key in config if key not in opt]
@@ -85,7 +86,19 @@ class Select(object):
         self.reject_where = params.get('reject_where', None)
         self.reserve_frac = params.get('reserve_frac', 0.)
         self.nstars = params.get('nstars', None)
+        self.nstars_per_chip = params.get('nstars_per_chip', None)
         self.rng = np.random.default_rng(params.get('seed', None))
+
+        if self.nstars is not None and self.nstars_per_chip is not None:
+            raise ValueError('Cannot set both nstars and nstars_per_chip')
+        if self.nstars is not None and self.nstars <= 0:
+            raise ValueError('nstars must be positive')
+        if self.nstars_per_chip is not None and self.nstars_per_chip <= 0:
+            raise ValueError('nstars_per_chip must be positive')
+        if self.min_sep is not None and self.min_sep <= 0:
+            raise ValueError('min_sep must be positive')
+        if not 0 <= self.reserve_frac < 1:
+            raise ValueError('reserve_frac must be between 0 and 1')
 
         if self.size_reject == 1:
             # Enable True to be equivalent to 10.  True comes in as 1.0, which would be a
@@ -174,6 +187,9 @@ class Select(object):
             :nstars:        After the rejection cuts, keep at most this many stars total,
                             choosing the ones with the highest S/N across all images.
                             [default: None]
+            :nstars_per_chip: After the rejection cuts, keep at most this many stars on each
+                            chip, choosing the highest S/N stars independently per chip.
+                            Cannot be combined with nstars. [default: None]
             :reserve_frac:  Reserve a fraction of the stars from the PSF calculations, so they
                             can serve as fair points for diagnostic testing.  These stars will
                             not be used to constrain the PSF model, but the output files will
@@ -426,8 +442,6 @@ class Select(object):
                 good_stars = [s for f,s in zip(flux,good_stars) if f < flux_cut]
 
         if self.min_sep is not None and len(good_stars) > 0:
-            if self.min_sep <= 0.:
-                raise ValueError("min_sep must be positive")
             # Reject all stars that have a near neighbor within min_sep.
             # Use (u,v), which are in arcsec, so min_sep is in natural angular units.
             object_uv = np.array([(obj['u'], obj['v']) for obj in objects])
@@ -441,10 +455,22 @@ class Select(object):
                                nremove, self.min_sep)
                 good_stars = [s for s, r in zip(good_stars, remove) if not r]
 
+        if self.nstars_per_chip is not None:
+            chipnums = np.array([star['chipnum'] for star in good_stars])
+            snrs = np.array([star['raw_snr'] for star in good_stars])
+            keep = []
+            for chipnum in np.unique(chipnums):
+                idx = np.flatnonzero(chipnums == chipnum)
+                if self.nstars_per_chip < len(idx):
+                    logger.info('Limiting chip %s to %d stars with highest S/N out of %d '
+                                'candidates', chipnum, self.nstars_per_chip, len(idx))
+                    idx = idx[np.argsort(snrs[idx])[::-1][:self.nstars_per_chip]]
+                keep.extend(idx)
+            keep.sort()
+            good_stars = [good_stars[k] for k in keep]
+
         if self.nstars is not None and self.nstars < len(good_stars):
-            if self.nstars < 0:
-                raise ValueError("nstars must be non-negative")
-            snrs = np.array([star.data.properties['raw_snr'] for star in good_stars])
+            snrs = np.array([star['raw_snr'] for star in good_stars])
             keep = np.argsort(snrs)[::-1][:self.nstars]
             keep.sort()
             logger.info("Limiting to %d stars with highest S/N out of %d candidates",

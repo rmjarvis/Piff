@@ -91,13 +91,14 @@ class SimplePSF(PSF):
         return self.interp.property_names
 
     @classmethod
-    def parseKwargs(cls, config, base, logger):
+    def parseKwargs(cls, config, base, logger, chipnums=None):
         """Parse the psf field of a configuration dict and return the kwargs to use for
         initializing an instance of the class.
 
         :param config:      The psf field of the configuration dict, config['psf']
         :param base:        The base configuration dict.
         :param logger:      A logger object for logging debug info. [default: None]
+        :param chipnums:    A list of chipnums to make PSFs for. [default: None]
 
         :returns: a kwargs dict to pass to the initializer
         """

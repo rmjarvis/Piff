@@ -20,6 +20,8 @@ import yaml
 import os
 import galsim
 import logging
+import copy
+import io
 
 
 # Add a logging level between INFO and DEBUG
@@ -108,14 +110,57 @@ def parse_variables(config, variables, logger):
         new_params[key] = value
     galsim.config.UpdateConfig(config, new_params)
 
-def read_config(file_name):
+def read_config(file_name, preserve_comments=False):
     """Read a configuration dict from a file.
 
     :param file_name:   The file name from which the configuration dict should be read.
+    :param preserve_comments: Retain YAML comments so they get written out by copy_config.
+                              [default: False]
     """
     with open(file_name) as fin:
-        config = yaml.safe_load(fin.read())
+        if preserve_comments:
+            import ruamel.yaml
+            reader = ruamel.yaml.YAML()
+            reader.preserve_quotes = True
+            config = reader.load(fin)
+        else:
+            config = yaml.safe_load(fin)
     return config
+
+
+def copy_config(config, logger=None):
+    """Write the configuration before processing, if output.copy_config is specified.
+
+    If the config dict was read by read_config with preserve_comments=True, then these
+    comments will be output as well. The written config will include any changes made
+    by command-line parameters.
+
+    :param config:      The full configuration dict, before input/model processing.
+    :param logger:      A logger object for logging progress. [default: None]
+    """
+    from .util import ensure_dir
+
+    if 'copy_config' not in config['output']:
+        return
+
+    # Resolve paths on a separate dict so parser caches do not enter the saved YAML.
+    base = galsim.config.CleanConfig(config)
+    file_name = galsim.config.ParseValue(base['output'], 'copy_config', base, str)[0]
+    if 'dir' in base['output']:
+        directory = galsim.config.ParseValue(base['output'], 'dir', base, str)[0]
+        file_name = os.path.join(directory, file_name)
+    ensure_dir(file_name)
+
+    with open(file_name, 'w') as fout:
+        if type(config) is dict:
+            yaml.safe_dump(config, fout, sort_keys=False, indent=4)
+        else:
+            import ruamel.yaml
+            writer = ruamel.yaml.YAML()
+            writer.preserve_quotes = True
+            writer.indent(mapping=4, sequence=4, offset=2)
+            writer.dump(config, fout)
+    LoggerWrapper(logger).info('Wrote configuration to %s', file_name)
 
 
 def _migrate_config(config, migrate_keys, logger):
@@ -176,7 +221,7 @@ def process(config, logger=None):
     objects, wcs, pointing, bandpass = Input.process(config['input'], config, logger=logger)
     stars = Select.process(config.get('select',{}), objects, config, logger=logger)
 
-    psf = PSF.process(config['psf'], config, logger=logger)
+    psf = PSF.process(config['psf'], config, logger=logger, chipnums=list(wcs))
     psf.set_context(wcs, pointing, bandpass)
     psf.fit(stars, logger=logger)
 
@@ -192,10 +237,21 @@ def piffify(config, logger=None):
     This includes writing the model to disk according to the output field.
     If you would rather get the psf object in return, see the process function.
 
+    If ``log_file`` exists at the top level of the config dict, then add a
+    handler to the logger to send logging information to that file.
+
+    If ``output.copy_config`` is specified, write the configuration to the specified
+    filename relative to ``output.dir`` if given. If the config dict came from
+    `read_config` with ``preserve_comments=True``, then the comments will be included in
+    the output. (The piffify executable does this.)
+
     :param config:      The configuration file that defines how to build the model
     :param logger:      A logger object for logging progress. [default: None]
     """
     from .output import Output
+    from .util import ensure_dir
+
+    config = copy.deepcopy(config)
 
     for key in ['input', 'output', 'psf']:
         if key not in config:
@@ -205,11 +261,34 @@ def piffify(config, logger=None):
         verbose = config.get('verbose', 1)
         logger = setup_logger(verbose=verbose)
 
-    psf = process(config, logger)
+    copy_config(config, logger)
 
-    # write it out to a file
-    output = Output.process(config['output'], config, logger=logger)
-    output.write(psf, logger=logger)
+    # If we used ruamel to load the config, then we don't need its preserved comments
+    # and different value types. Serializing through yaml safe_load cleans it up.
+    if type(config) is not dict:
+        import ruamel.yaml
+        stream = io.StringIO()
+        ruamel.yaml.YAML().dump(config, stream)
+        config = yaml.safe_load(stream.getvalue())
+
+    handler = None
+    if 'log_file' in config:
+        log_file = galsim.config.ParseValue(config, 'log_file', config, str)[0]
+        ensure_dir(log_file)
+        handler = logging.FileHandler(log_file)
+        handler.setFormatter(logging.Formatter('%(message)s'))
+        logger.addHandler(handler)
+
+    try:
+        psf = process(config, logger)
+
+        # write it out to a file
+        output = Output.process(config['output'], config, logger=logger)
+        output.write(psf, logger=logger)
+    finally:
+        if handler is not None:
+            logger.removeHandler(handler)
+            handler.close()
 
 def plotify(config, logger=None):
     """Take a Piff model, load in images, and execute output.

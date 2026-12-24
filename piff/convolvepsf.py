@@ -132,13 +132,14 @@ class ConvolvePSF(PSF):
                 comp.set_context(wcs, pointing, bandpass)
 
     @classmethod
-    def parseKwargs(cls, config, base, logger):
+    def parseKwargs(cls, config, base, logger, chipnums=None):
         """Parse the psf field of a configuration dict and return the kwargs to use for
         initializing an instance of the class.
 
         :param config:      The psf field of the configuration dict, config['psf']
         :param base:        The base configuration dict.
         :param logger:      A logger object for logging debug info. [default: None]
+        :param chipnums:    A list of chipnums to make PSFs for. [default: None]
 
         :returns: a kwargs dict to pass to the initializer
         """
@@ -160,13 +161,17 @@ class ConvolvePSF(PSF):
         components = config['components']
         kwargs['components'] = []
         for comp in components:
-            kwargs['components'].append(PSF.process(comp, base, logger=logger))
+            kwargs['components'].append(PSF.process(comp, base, logger=logger, chipnums=chipnums))
 
         if 'outliers' in config:
             outliers = Outliers.process(config['outliers'], base, logger=logger)
             kwargs['outliers'] = outliers
 
         return kwargs
+
+    def clear_cache(self):
+        for component in self.components:
+            component.clear_cache()
 
     def setup_params(self, stars, inplace=False):
         """Make sure the stars have the right shape params object

@@ -1,0 +1,26 @@
+# Configuration copied by test_copy_config.
+version: 32  # Run version; command-line overrides must retain this comment.
+
+# The input file includes a single Gaussian star.
+input:
+    image_file_name: output/copy_config/image.fits
+    cat_file_name: output/copy_config/catalog.fits
+    stamp_size: 25
+    noise: 1.0
+
+select:
+    max_snr_weight: 0
+
+# Fit this with a simple Gaussian PSF with no spatial variation.
+psf:
+    type: Simple
+    model:
+        type: Gaussian
+    interp:
+        type: Mean
+
+output:
+    dir: output/copy_config
+    file_name: run.piff
+    # The copy filename can be an expression derived from other values. (E.g. version here.)
+    copy_config: '$f"piff_config_v{@version}.yaml"'
