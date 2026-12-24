@@ -96,8 +96,6 @@ class SizeMagStats(Stats):
         :returns: fig, ax
         """
         from matplotlib.figure import Figure
-        from .config import LoggerWrapper
-        logger = LoggerWrapper(logger)
         fig = Figure(figsize=(8,6))
         ax = fig.add_subplot(1,1,1)
 

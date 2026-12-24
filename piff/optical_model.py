@@ -283,7 +283,7 @@ class Optical(Model):
             self.base_aberrations[0:len(base_aberrations)] += base_aberrations
 
     # fit is currently a DUMMY routine
-    def fit(self, star, logger=None, convert_func=None, draw_method=None):
+    def fit(self, star, logger=None, draw_func=None):
         """Warning: This method just updates the fit with the chisq and dof!
 
         :param star:    A Star instance
@@ -292,8 +292,12 @@ class Optical(Model):
         """
         image = star.image
         weight = star.weight
-        # make image from self.draw
-        model_image = self.draw(star).image
+        if draw_func is None:
+            model_image = self.draw(star).image
+        else:
+            params = star.fit.get_params(self._num)
+            prof = self.getProfile(params, star=star)._shift(*star.fit.center) * star.fit.flux
+            model_image = draw_func(prof, star.image.copy())
 
         # compute chisq
         chisq = np.std(image.array - model_image.array)
@@ -415,7 +419,8 @@ class Optical(Model):
         return params
 
 
-    def getProfile(self,params=None,zernike_coeff=None,r0=None,L0=None,g1=0.,g2=0.):
+    def getProfile(self, params=None, zernike_coeff=None, r0=None, L0=None, g1=0., g2=0.,
+                   star=None):
         """Get a version of the model as a GalSim GSObject
 
         :param params          An ndarray with the parameters ordered via idx_PARAM data members
@@ -424,6 +429,7 @@ class Optical(Model):
         :param L0              Atmospheric Outer scale [meters]
         :param g1              Atmospheric g1 Shear
         :param g2              Atmospheric g2 Shear
+        :param star            Optional star. Unused by this model.
 
         :returns: a galsim.GSObject instance of the combined optics, atmosphere and diffusion PSF
         """

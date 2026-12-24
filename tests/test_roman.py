@@ -15,6 +15,7 @@
 from __future__ import print_function
 
 from contextlib import contextmanager
+from functools import partial
 import os
 import shutil
 import tempfile
@@ -168,6 +169,7 @@ def test_roman_optics():
         chromatic_psf.drawStar(chromatic_stars[0])
         assert chromatic_stars[0].data.sed_eff is sed
 
+        # A chromatic fit requires an SED for each star.
         missing_sed_star = piff.Star.makeTarget(
             x=123.4,
             y=456.7,
@@ -175,9 +177,8 @@ def test_roman_optics():
             scale=0.11,
             properties={'sca': 5},
         ).withFlux(1.0, (0.0, 0.0))
-        missing_sed_stars, _ = chromatic_psf.initialize_params([missing_sed_star], logger=logger)
         with pytest.raises(ValueError) as err:
-            chromatic_psf.drawStar(missing_sed_stars[0])
+            chromatic_psf.fit([missing_sed_star], logger=logger)
         assert "requires each star to have an effective SED" in str(err.value)
 
         # Helper function to use as a side-effect of getPSF to record what sca argument is used.
@@ -237,7 +238,7 @@ def test_roman_optics():
         # Check that it fails gracefully when no stars are left unflagged.
         flagged = stars[0].flag_if(True)
         with pytest.raises(RuntimeError) as err:
-            psf.single_iteration([flagged], logger=logger, convert_funcs=None, draw_method=None)
+            psf.single_iteration([flagged], logger=logger, draw_funcs=None)
         assert "No stars left to fit" in str(err.value)
 
         # Check outliers round trip through file
@@ -463,7 +464,7 @@ def test_fit():
         # realistic while still providing measurable signal in this unit test.
         truth_params = np.array([0.004, -0.003, 0.005])
         prof = model.getProfile(truth_params, star=star)
-        model._draw_profile_to_image(prof * star.fit.flux, star.image, star.image_pos, star)
+        (prof * star.fit.flux).drawImage(image=star.image, center=star.image_pos, method='auto')
         fitted = model.fit(star)
         print('fit = ',fitted.fit.params)
         # 1 pass isn't great, but after 2 passes, the agreement is sub percent.
@@ -498,10 +499,10 @@ def test_fit():
             model.getProfile(star=star, params=np.zeros(model.param_len+2))
         assert "params must have length 3" in str(err.value)
 
-        # Error if convert_funcs is given but has different length than stars.
+        # Error if draw_funcs is given but has different length than stars.
         with pytest.raises(ValueError) as err:
-            model.fit_many([star], convert_funcs=[])
-        assert "len(convert_funcs) must match len(stars)" in str(err.value)
+            model.fit_many([star], draw_funcs=[])
+        assert "len(draw_funcs) must match len(stars)" in str(err.value)
 
 
 @timer
@@ -691,7 +692,7 @@ def test_fit_many():
         ]
         for star in stars:
             prof = model.getProfile(truth_params, star=star)
-            model._draw_profile_to_image(prof * star.fit.flux, star.image, star.image_pos, star)
+            (prof * star.fit.flux).drawImage(image=star.image, center=star.image_pos, method='auto')
 
         # 1 pass isn't great, but after 2 passes, the agreement is sub percent.
         # And 3 is within 0.1% agreement.
@@ -746,7 +747,7 @@ def test_fit_many_nproc():
         ]
         for star in stars:
             prof = model.getProfile(truth_params, star=star)
-            model._draw_profile_to_image(prof * star.fit.flux, star.image, star.image_pos, star)
+            (prof * star.fit.flux).drawImage(image=star.image, center=star.image_pos, method='auto')
 
         for _ in range(3):
             stars = model.fit_many(stars)
@@ -846,8 +847,7 @@ def test_chromatic():
             stars, nremoved = psf.single_iteration(
                 stars,
                 logger=logger,
-                convert_funcs=None,
-                draw_method=None,
+                draw_funcs=None,
             )
             assert nremoved == 0
 
@@ -1071,7 +1071,8 @@ def test_fit_linear():
             stars = [model.initialize(star) for star in stars]
             for star in stars:
                 prof = model.getProfile(truth_params, star=star)
-                model._draw_profile_to_image(prof * star.fit.flux, star.image, star.image_pos, star)
+                (prof * star.fit.flux).drawImage(image=star.image, center=star.image_pos,
+                                                method='auto')
 
             for _ in range(4):
                 stars = model.fit_many(stars)
@@ -1195,6 +1196,7 @@ def test_fit_linear_gradient():
         np.testing.assert_allclose(fitted_params, truth_params, atol=3.e-4, rtol=0.3)
         for star in stars:
             np.testing.assert_allclose(star.fit.params, fitted_params)
+
         for star in stars:
             model_star = model.draw(star)
             np.testing.assert_allclose(
@@ -1239,7 +1241,7 @@ def test_fit_linear_nproc():
         ])
         for star in stars:
             prof = model.getProfile(truth_params, star=star)
-            model._draw_profile_to_image(prof * star.fit.flux, star.image, star.image_pos, star)
+            (prof * star.fit.flux).drawImage(image=star.image, center=star.image_pos, method='auto')
 
         for _ in range(4):
             stars = model.fit_many(stars)
@@ -1249,8 +1251,8 @@ def test_fit_linear_nproc():
 
 
 @timer
-def test_optics_convert_funcs():
-    """Check aberration recovery when fitting with a nontrivial convert_func (profile shear).
+def test_optics_draw_funcs():
+    """Check aberration recovery when fitting with a nontrivial drawing callback (profile shear).
     """
     with fast_pupil_bin():
         bandpass = galsim.roman.getBandpasses()['H158']
@@ -1284,26 +1286,26 @@ def test_optics_convert_funcs():
 
         truth_params = np.array([0.004, -0.003, 0.005])
 
-        def apply_shear(prof):
-            return prof.shear(g1=0.01, g2=-0.005)
+        def draw_func(prof, image, center):
+            return prof.shear(g1=0.01, g2=-0.005).drawImage(
+                image=image, center=center, method='auto')
 
-        convert_funcs = [apply_shear] * len(stars)
+        draw_funcs = [partial(draw_func, center=star.image_pos) for star in stars]
         for star in stars:
             # True profile is sheared version of optical PSF.
             prof = psf.model.getProfile(truth_params, star=star).shear(g1=0.01, g2=-0.005)
-            psf.model._draw_profile_to_image(prof, star.image, star.image_pos, star)
+            prof.drawImage(image=star.image, center=star.image_pos, method='auto')
 
         for _ in range(3):
             stars, nremoved = psf.single_iteration(
                 stars,
                 logger=logger,
-                convert_funcs=convert_funcs,
-                draw_method=None,
+                draw_funcs=draw_funcs,
             )
             assert nremoved == 0
             print('params[0] => ',stars[0].fit.params)
 
-        assert len(stars) == len(convert_funcs)
+        assert len(stars) == len(draw_funcs)
         print('truth = ',truth_params)
         for i, star in enumerate(stars):
             print(f'star {i} params = ',star.fit.params)
@@ -1530,6 +1532,92 @@ def test_roman_diffusion():
         np.testing.assert_allclose(restored.draw(**kwargs).array, psf.draw(**kwargs).array,
                                    atol=1.e-10)
 
+def test_chromatic_diffusion_transform():
+    """Test fitting an overall dilation to a diffusion component in a chromatic fit.
+    """
+    with fast_pupil_bin():
+        config = {
+            'type': 'Convolve',
+            'max_iter': 3,
+            'chisq_thresh': 1.e-5,
+            'components': [
+                {
+                    'type': 'RomanOptics',
+                    'chromatic': True,
+                    'max_zernike': 4,
+                },
+                {
+                    'type': 'Transform',
+                    'dilation': {'init': 0.9, 'fit': True},
+                    'interp': {'type': 'Mean'},
+                    'base_psf': {
+                        'model': {
+                            'type': 'GaussianMixture',
+                            'weights': [1.0],
+                            'sigmas': [0.04],
+                        },
+                        'interp': {'type': 'Fixed'},
+                    },
+                },
+            ],
+        }
+        psf = piff.PSF.process(config)
+
+        # The optics component is chromatic, which will make the whole PSF chromatic.
+        # This is relevant for the dilation fit, since it will need to draw chromatically,
+        # even thought it and it's base_psf are both achromatic.
+        optics, diffusion = psf.components
+        assert optics.chromatic
+        assert not diffusion.base_psf.chromatic
+        assert not diffusion.chromatic
+        assert psf.chromatic
+
+        # Check the required bandpass and effective SED before starting the fit.
+        wcs = galsim.PixelScale(0.11)
+        bandpass = galsim.roman.getBandpasses()['H158']
+        star = piff.Star.makeTarget(x=800.1, y=950.2, wcs=wcs, stamp_size=25,
+                                    sca=5, chipnum=0, trust_pos=True)
+        with np.testing.assert_raises(ValueError) as error:
+            psf.fit([star])
+        assert 'requires a bandpass' in str(error.exception)
+        psf.set_context({0: wcs}, None, bandpass)
+        with np.testing.assert_raises(ValueError) as error:
+            psf.fit([star])
+        assert 'requires each star to have an effective SED' in str(error.exception)
+
+        # Draw the profile with a simple linear-slope SED.
+        true_dilation = 0.88
+        flux = 1000
+        flat_bandpass = make_flat(bandpass)
+        wave = [bandpass.blue_limit, bandpass.red_limit]
+        sed = galsim.SED(galsim.LookupTable(wave, [1.0, 2.0]), 'nm', 'fphotons')
+        sed = sed.withFlux(1000, flat_bandpass)
+        data = piff.StarData(star.image, star.image_pos, bandpass=bandpass, sed_eff=sed,
+                             properties={'sca': 5, 'chipnum': 0, 'trust_pos': True})
+        star = piff.Star(data, star.fit)
+        optical = optics.model.getProfile(np.zeros(1), star=star)
+        expected = galsim.Convolve(optical, galsim.Gaussian(sigma=0.04 * true_dilation))
+        (expected * sed).drawImage(flat_bandpass, image=star.image, center=star.image_pos)
+
+        # Fit for the dilation of the diffusion component.
+        psf.fit([star])
+        fitted = psf.stars[0]
+        assert not fitted.is_flagged
+        print('fitted dilation = ',fitted.fit.get_params(1))
+        np.testing.assert_allclose(fitted.fit.get_params(1), [0.88], rtol=0.005)
+        result = psf.drawStar(fitted)
+        np.testing.assert_allclose(result.image.array, star.image.array,
+                                   atol=0.002 * star.image.array.max())
+
+        # Check that Sum and SingleChip also propagate the chromatic property.
+        summed = piff.SumPSF([psf])
+        assert summed.chromatic
+        single_chip = piff.SingleChipPSF(summed)
+        assert single_chip.chromatic
+        single_chip.psf_by_chip = {0: summed}
+        assert single_chip.chromatic
+
+
 def test_pixelgrid_sum_io():
     """A fitted RomanOptics + PixelGrid sum must render identically after I/O.
     """
@@ -1547,7 +1635,7 @@ def test_pixelgrid_sum_io():
                                     properties={'sca': 5, 'chipnum': 0, 'trust_pos': True})
         # Inject an optical PSF with a small extra component for the grid to absorb.
         profile = optics.model.getProfile(np.array([0.004, -0.003, 0.005]), star=star)
-        optics.model._draw_profile_to_image(profile, star.image, star.image_pos, star)
+        profile.drawImage(image=star.image, center=star.image_pos, method='auto')
         galsim.Gaussian(sigma=0.15, flux=0.03).drawImage(
             image=star.image, method='no_pixel', center=star.image_pos, add_to_image=True)
         psf.fit([star])
@@ -1572,7 +1660,8 @@ if __name__ == '__main__':
     test_fit_linear()
     test_fit_linear_gradient()
     test_fit_linear_nproc()
-    test_optics_convert_funcs()
+    test_optics_draw_funcs()
     test_sca_interp()
     test_roman_diffusion()
+    test_chromatic_diffusion_transform()
     test_pixelgrid_sum_io()

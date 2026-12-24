@@ -16,7 +16,10 @@ Output file changes
 New features
 ------------
 
+- Added TransformPSF, which can fit for an affine transformation to another PSF.
+
 
 Bug fixes
 ---------
 
+- Fixed how composite PSFs draw their profiles where one component is chromatic.

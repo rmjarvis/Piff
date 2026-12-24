@@ -24,12 +24,14 @@ from .psf import PSF
 from .util import make_dtype, adjust_value, run_multi
 
 # Used by SingleChipPSF.fit
-def single_chip_run(chipnum, single_psf, stars, wcs, convert_funcs, draw_method, logger):
+def single_chip_run(chipnum, single_psf, stars, wcs, draw_funcs, logger):
     # Make a copy of single_psf for each chip
     psf_chip = copy.deepcopy(single_psf)
 
     # Break the list of stars up into a list for each chip
-    stars_chip = [ s for s in stars if s['chipnum'] == chipnum ]
+    indices = [i for i, s in enumerate(stars) if s['chipnum'] == chipnum]
+    stars_chip = [stars[i] for i in indices]
+    draw_funcs_chip = None if draw_funcs is None else [draw_funcs[i] for i in indices]
 
     # Set the wcs correctly for this chip
     wcs_chip = { chipnum : wcs[chipnum] }
@@ -37,7 +39,7 @@ def single_chip_run(chipnum, single_psf, stars, wcs, convert_funcs, draw_method,
 
     # Run the psf_chip fit function using this stars and wcs (and the same pointing)
     logger.info("Building solution for chip %s with %d stars", chipnum, len(stars_chip))
-    psf_chip.fit(stars_chip, logger=logger, convert_funcs=convert_funcs, draw_method=draw_method)
+    psf_chip.fit(stars_chip, logger=logger, draw_funcs=draw_funcs_chip)
 
     return psf_chip
 
@@ -81,6 +83,28 @@ class SingleChipPSF(PSF):
     def interp_property_names(self):
         return self.single_psf.interp_property_names
 
+    @property
+    def chromatic(self):
+        if hasattr(self, 'psf_by_chip'):
+            psfs = [psf for psf in self.psf_by_chip.values() if psf is not None]
+        else:
+            psfs = []
+        if psfs:
+            return any(psf.chromatic for psf in psfs)
+        else:
+            return self.single_psf.chromatic
+
+    @property
+    def is_fixed(self):
+        if hasattr(self, 'psf_by_chip'):
+            psfs = [psf for psf in self.psf_by_chip.values() if psf is not None]
+        else:
+            psfs = []
+        if psfs:
+            return all(psf.is_fixed for psf in psfs)
+        else:
+            return self.single_psf.is_fixed
+
     @classmethod
     def parseKwargs(cls, config, base, logger):
         """Parse the psf field of a configuration dict and return the kwargs to use for
@@ -113,8 +137,7 @@ class SingleChipPSF(PSF):
 
         return { 'single_psf' : single_psf, 'nproc' : nproc }
 
-    def fit(self, stars, wcs=None, pointing=None, logger=None, convert_funcs=None,
-            draw_method=None):
+    def fit(self, stars, wcs=None, pointing=None, logger=None, draw_funcs=None):
         """Fit interpolated PSF model to star data using standard sequence of operations.
 
         :param stars:           A list of Star instances.
@@ -122,12 +145,8 @@ class SingleChipPSF(PSF):
         :param pointing:        A galsim.CelestialCoord object giving the telescope pointing.
                                 [deprecated]
         :param logger:          A logger object for logging debug info. [default: None]
-        :param convert_funcs:   An optional list of function to apply to the profiles being fit
-                                before drawing it onto the image.  This is used by composite PSFs
-                                to isolate the effect of just this model component.  If provided,
-                                it should be the same length as stars. [default: None]
-        :param draw_method:     The method to use with the GalSim drawImage command. If not given,
-                                use the default method for the PSF model being fit. [default: None]
+        :param draw_funcs:      Optional list of functions ``draw_func(prof, image)``
+                                to draw the candidate profiles, one per star. [default: None]
         """
         from .config import LoggerWrapper
         logger = LoggerWrapper(logger)
@@ -142,8 +161,7 @@ class SingleChipPSF(PSF):
             single_psf=self.single_psf,
             stars=stars,
             wcs=self.wcs,
-            convert_funcs=convert_funcs,
-            draw_method=draw_method,
+            draw_funcs=draw_funcs,
         )
 
         output = run_multi(single_chip_run, self.nproc, raise_except=False,

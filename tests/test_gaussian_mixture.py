@@ -290,7 +290,7 @@ def test_fixed():
         interp = piff.Interp.process({'type': 'Fixed'})
         interp.set_num(num)
         assert interp.property_names == ()
-        assert not interp.fit_parameters
+        assert interp.is_fixed
         assert not interp.degenerate_points
         stars = []
         for x, y in [(10., 20.), (30., 40.)]:
@@ -317,7 +317,7 @@ def test_fixed():
             restored = piff.Interp.read(reader, 'interp')
         restored.set_num(num)
         assert isinstance(restored, piff.Fixed)
-        assert not restored.fit_parameters
+        assert restored.is_fixed
         np.testing.assert_array_equal(restored.interpolate(changed).fit.get_params(num),
                                       nominal)
 

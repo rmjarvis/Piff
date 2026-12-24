@@ -45,10 +45,11 @@ class Interp(object):
     # The values in this dict will be the Interp sub-classes.
     valid_interp_types = {}
     _transformed_params = False
+    degenerate_points = False
 
-    # Whether SimplePSF should fit individual model parameter vectors before solve().
-    # Fixed sets this to False to skip the model fitting steps.
-    fit_parameters = True
+    # Whether the "interpolation" just fixes the parameters to their initial values.
+    # Notably, this is True for Fixed.
+    is_fixed = False
 
     @classmethod
     def process(cls, config, base=None, logger=None):

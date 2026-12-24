@@ -24,21 +24,23 @@ from .star import Star, StarFit
 from .outliers import Outliers
 
 
-# A helper class used to convolve a single component's profile with the other
-# profiles in a full Convolve context.
-# It is callable, so it acts as a convert_func, which first applies the component's
-# own convert_func (if any), and then convolves it with the other components.
-class _ConvolveProfile:
-    def __init__(self, others, convert_func):
+# A helper class used to draw a single component in a ConvolvePSF, convolving it with
+# the other profiles in the full PSF. It is callable, so it acts as a draw_func that can
+# be passed to multiprocessing workers.
+class _ConvolveDraw:
+    def __init__(self, others, draw_func, method, star, flat_bandpass):
         self.others = others
-        self.convert_func = convert_func
+        self.draw_func = draw_func
+        self.method = method
+        self.star = star
+        self.flat_bandpass = flat_bandpass
 
-    def __call__(self, prof):
-        # Apply the profile's own convert_func if necessary.
-        if self.convert_func is not None:
-            prof = self.convert_func(prof)
-        # Now convolve with others.
-        return galsim.Convolve(prof, self.others)
+    def __call__(self, prof, image):
+        prof = galsim.Convolve(prof, self.others)
+        if self.draw_func is None:
+            return PSF._draw_profile(prof, image, self.method, self.star, self.flat_bandpass)
+        else:
+            return self.draw_func(prof, image)
 
 
 class ConvolvePSF(PSF):
@@ -118,13 +120,25 @@ class ConvolvePSF(PSF):
         return self._num_components
 
     @property
+    def chromatic(self):
+        return any(comp.chromatic for comp in self.components)
+
+    @property
+    def is_fixed(self):
+        return all(comp.is_fixed for comp in self.components)
+
+    @property
+    def degenerate_points(self):
+        return any(comp.degenerate_points for comp in self.components)
+
+    @property
     def interp_property_names(self):
         names = set()
         for c in self.components:
             names.update(c.interp_property_names)
         return names
 
-    def set_context(self, wcs, pointing, bandpass):
+    def set_context(self, wcs, pointing=None, bandpass=None):
         super().set_context(wcs, pointing, bandpass)
         if isinstance(self.components, list):
             # If it's a list, then building components has been completed.
@@ -201,32 +215,26 @@ class ConvolvePSF(PSF):
             # After the first one, set default_init to 'delta'
             default_init='delta'
 
-        # If any components are degenerate, mark the convolution as degenerate.
-        self.degenerate_points = any([comp.degenerate_points for comp in self.components])
-
         return stars, nremoved
 
-    def single_iteration(self, stars, logger, convert_funcs, draw_method):
+    def single_iteration(self, stars, logger, draw_funcs):
         nremoved = 0  # For this iteration
 
         # Fit each component in order
         for k, comp in enumerate(self.components):
             logger.verbose("Starting work on component %d (%s)", k, comp._type_name)
 
-            # Update the convert_funcs to add a convolution by the other components.
-            new_convert_funcs = []
-            for k, star in enumerate(stars):
+            # Update the draw_funcs to draw each component convolved by the other components.
+            new_draw_funcs = []
+            for i, star in enumerate(stars):
                 others, method = self._getRawProfile(star, skip=comp)
 
-                cf = convert_funcs[k] if convert_funcs is not None else None
+                draw_func = draw_funcs[i] if draw_funcs is not None else None
                 if others is not None:
-                    # Note: we used to use a lambda for this, but it doesn't work here, since
-                    # the closure doesn't keep the value of others for each star. It just
-                    # ends up using the others for the last star in the loop.
-                    cf = _ConvolveProfile(others, cf)
-                new_convert_funcs.append(cf)
+                    draw_func = _ConvolveDraw(others, draw_func, method, star, self.flat_bandpass)
+                new_draw_funcs.append(draw_func)
 
-            stars, nremoved1 = comp.single_iteration(stars, logger, new_convert_funcs, method)
+            stars, nremoved1 = comp.single_iteration(stars, logger, new_draw_funcs)
             nremoved += nremoved1
 
             # Update the current models for later components
@@ -276,13 +284,6 @@ class ConvolvePSF(PSF):
             inplace = True  # For later components, it is safe to modify in place.
         return star
 
-    def _drawStar(self, star):
-        params = star.fit.get_params(self._num)
-        prof, method = self._getRawProfile(star)
-        prof = prof.shift(star.fit.center) * star.fit.flux
-        image = prof.drawImage(image=star.image.copy(), method=method, center=star.image_pos)
-        return Star(star.data.withNew(image=image), star.fit)
-
     def _getRawProfile(self, star, skip=None):
         # Get each component profile
         profiles = []
@@ -314,8 +315,6 @@ class ConvolvePSF(PSF):
         :param writer:      A writer object that encapsulates the serialization format.
         :param logger:      A logger object for logging debug info.
         """
-        from .config import LoggerWrapper
-        logger = LoggerWrapper(logger)
         chisq_dict = {
             'chisq' : self.chisq,
             'last_delta_chisq' : self.last_delta_chisq,

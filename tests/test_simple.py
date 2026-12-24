@@ -692,6 +692,7 @@ def test_model():
     model = piff.Model()
     np.testing.assert_raises(NotImplementedError, model.initialize, None)
     np.testing.assert_raises(NotImplementedError, model.fit, None)
+    np.testing.assert_raises(NotImplementedError, model.getProfile, None)
 
     # Models without a physical constraint retain the original proposal unchanged.
     proposal = np.array([1., 2., 3.])
@@ -849,6 +850,9 @@ def test_psf():
     # Can't do much with a base PSF class
     psf = piff.PSF()
     psf.set_num(None)
+    assert not psf.is_fixed
+    assert not psf.chromatic
+    logger = piff.config.LoggerWrapper(None)
     np.testing.assert_raises(NotImplementedError, psf.parseKwargs, None, None)
     np.testing.assert_raises(NotImplementedError, psf.interpolateStar, star)
     np.testing.assert_raises(NotImplementedError, psf.interpolateStarList, [star])
@@ -856,12 +860,12 @@ def test_psf():
     np.testing.assert_raises(NotImplementedError, psf.drawStarList, [star])
     np.testing.assert_raises(NotImplementedError, psf._drawStar, star)
     np.testing.assert_raises(NotImplementedError, psf._getProfile, star)
-    np.testing.assert_raises(NotImplementedError, psf.single_iteration, [star], None, None, None)
+    np.testing.assert_raises(NotImplementedError, psf.single_iteration, [star], logger, None)
     with np.testing.assert_raises(NotImplementedError):
         psf.fit_center
 
     # initialize_params doesn't do anything, but works
-    stars, nremove = psf.initialize_params([star], None)
+    stars, nremove = psf.initialize_params([star], logger)
     assert stars == [star]
     assert nremove == 0
 
@@ -935,6 +939,24 @@ def test_psf():
     assert isinstance(psf, piff.SingleChipPSF)
     assert psf.nproc == 2
     assert isinstance(psf.single_psf, piff.SimplePSF)
+
+    # A SingleChip PSF inherits the fixed status of its per-chip template.
+    assert not psf.is_fixed
+    assert not psf.chromatic
+    fixed = piff.SingleChipPSF(piff.SimplePSF(piff.Gaussian(), piff.Fixed()))
+    assert fixed.is_fixed
+
+    # Once there are per-chip solutions, use their properties, ignoring failed chips.
+    psf.psf_by_chip = {0: fixed.single_psf, 1: None}
+    assert psf.is_fixed
+    assert not psf.chromatic
+    psf.psf_by_chip[1] = psf.single_psf
+    assert not psf.is_fixed
+
+    # Sum and Convolve are fixed only when all their components are fixed.
+    for psf_type in (piff.SumPSF, piff.ConvolvePSF):
+        assert psf_type([fixed.single_psf]).is_fixed
+        assert not psf_type([fixed.single_psf, psf.single_psf]).is_fixed
 
 @timer
 def test_load_images():

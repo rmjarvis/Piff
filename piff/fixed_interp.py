@@ -11,7 +11,7 @@ class Fixed(Mean):
     SimplePSF skips model-parameter fitting for this interpolator.
     """
     _type_name = 'Fixed'
-    fit_parameters = False
+    is_fixed = True
 
     @property
     def property_names(self):

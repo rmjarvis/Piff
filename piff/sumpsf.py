@@ -100,13 +100,25 @@ class SumPSF(PSF):
         return self._num_components
 
     @property
+    def chromatic(self):
+        return any(comp.chromatic for comp in self.components)
+
+    @property
+    def is_fixed(self):
+        return all(comp.is_fixed for comp in self.components)
+
+    @property
+    def degenerate_points(self):
+        return any(comp.degenerate_points for comp in self.components)
+
+    @property
     def interp_property_names(self):
         names = set()
         for c in self.components:
             names.update(c.interp_property_names)
         return names
 
-    def set_context(self, wcs, pointing, bandpass):
+    def set_context(self, wcs, pointing=None, bandpass=None):
         super().set_context(wcs, pointing, bandpass)
         if isinstance(self.components, list):
             for comp in self.components:
@@ -182,12 +194,9 @@ class SumPSF(PSF):
             # After the first one, set default_init to 'zero'
             default_init='zero'
 
-        # If any components are degenerate, mark the sum as degenerate.
-        self.degenerate_points = any([comp.degenerate_points for comp in self.components])
-
         return stars, nremoved
 
-    def single_iteration(self, stars, logger, convert_funcs, draw_method):
+    def single_iteration(self, stars, logger, draw_funcs):
         nremoved = 0  # For this iteration
 
         # Draw the current models for each component
@@ -207,8 +216,7 @@ class SumPSF(PSF):
                 modified_stars.append(modified_star)
 
             # Fit this component
-            new_stars, nremoved1 = comp.single_iteration(modified_stars, logger, convert_funcs,
-                                                         draw_method)
+            new_stars, nremoved1 = comp.single_iteration(modified_stars, logger, draw_funcs)
 
             # new_stars now has the updated fit components, but the data parts are corrupted by
             # subtracting the other components during fitting.
@@ -312,8 +320,6 @@ class SumPSF(PSF):
         :param writer:      A writer object that encapsulates the serialization format.
         :param logger:      A logger object for logging debug info.
         """
-        from .config import LoggerWrapper
-        logger = LoggerWrapper(logger)
         chisq_dict = {
             'chisq' : self.chisq,
             'last_delta_chisq' : self.last_delta_chisq,

@@ -23,7 +23,6 @@ from .model import Model
 from .interp import Interp
 from .outliers import Outliers
 from .psf import PSF
-from .config import LoggerWrapper
 
 class SimplePSF(PSF):
     """A PSF class that uses a single model and interpolator.
@@ -90,6 +89,18 @@ class SimplePSF(PSF):
     def interp_property_names(self):
         return self.interp.property_names
 
+    @property
+    def chromatic(self):
+        return self.model.chromatic
+
+    @property
+    def is_fixed(self):
+        return self.interp.is_fixed
+
+    @property
+    def degenerate_points(self):
+        return self.interp.degenerate_points
+
     @classmethod
     def parseKwargs(cls, config, base, logger):
         """Parse the psf field of a configuration dict and return the kwargs to use for
@@ -134,8 +145,7 @@ class SimplePSF(PSF):
 
         return kwargs
 
-    def initialize_params(self, stars, logger=None, default_init=None):
-        logger = LoggerWrapper(logger)
+    def initialize_params(self, stars, logger, default_init=None):
         nremoved = 0
 
         logger.debug("Initializing models")
@@ -164,19 +174,12 @@ class SimplePSF(PSF):
         # a basis interpolator, then we can use it.  It's kind of ugly to query this, but
         # the double dispatch makes it tricky to implement this with class heirarchy, so for
         # now we just check if we have all the required parts to use the quadratic form
-        if hasattr(self.interp, 'degenerate_points'):
-            self.quadratic_chisq = hasattr(self.model, 'chisq') and self.interp.degenerate_points
-            self.degenerate_points = self.interp.degenerate_points
-        else:
-            self.quadratic_chisq = False
-            self.degenerate_points = False
+        self.quadratic_chisq = hasattr(self.model, 'chisq') and self.degenerate_points
 
         return stars, nremoved
 
-    def single_iteration(self, stars, logger, convert_funcs, draw_method):
-        logger = LoggerWrapper(logger)
-
-        if not self.interp.fit_parameters:
+    def single_iteration(self, stars, logger, draw_funcs):
+        if self.interp.is_fixed:
             return self.interp.interpolateList(stars), 0
 
         # Perform the fit or compute design matrix as appropriate using just non-reserve stars
@@ -186,16 +189,15 @@ class SimplePSF(PSF):
 
         nremoved = 0  # For this iteration
         use_stars = []  # Just the stars we want to use for fitting.
-        use_convert_funcs = []  # Conversion functions corresponding to use_stars.
+        use_draw_funcs = []  # Drawing functions corresponding to use_stars.
         all_stars = []  # All the stars (with appropriate flags as necessary)
         for k, star in enumerate(stars):
             if not star.is_flagged and not star.is_reserve:
                 try:
-                    convert_func = None if convert_funcs is None else convert_funcs[k]
-                    star = fit_fn(star, logger=logger, convert_func=convert_func,
-                                  draw_method=draw_method)
+                    draw_func = None if draw_funcs is None else draw_funcs[k]
+                    star = fit_fn(star, logger=logger, draw_func=draw_func)
                     use_stars.append(star)
-                    use_convert_funcs.append(convert_func)
+                    use_draw_funcs.append(draw_func)
                 except Exception as e:
                     logger.warning("Failed fitting star at %s.", star.image_pos)
                     logger.warning("Excluding it from this iteration.")
@@ -218,8 +220,8 @@ class SimplePSF(PSF):
                 trial_stars = interp.interpolateList(
                     use_stars, reconstruct_params=self.model.reconstruct_params)
                 chisq = 0.
-                for star, convert_func in zip(trial_stars, use_convert_funcs):
-                    resid = self.model.residual(star, convert_func, draw_method)
+                for star, draw_func in zip(trial_stars, use_draw_funcs):
+                    resid = self.model.residual(star, draw_func)
                     chisq += np.dot(resid, resid)
                 return chisq
 
@@ -277,11 +279,9 @@ class SimplePSF(PSF):
         self.model.normalize(star)
         return star
 
-    def _drawStar(self, star):
-        return self.model.draw(star)
-
     def _getRawProfile(self, star):
-        return self.model.getProfile(star.fit.get_params(self._num)), self.model._method
+        prof = self.model.getProfile(star.fit.get_params(self._num), star=star)
+        return prof, self.model._method
 
     def _finish_write(self, writer, logger):
         """Finish the writing process with any class-specific steps.
@@ -289,8 +289,6 @@ class SimplePSF(PSF):
         :param writer:      A writer object that encapsulates the serialization format.
         :param logger:      A logger object for logging debug info.
         """
-        from .config import LoggerWrapper
-        logger = LoggerWrapper(logger)
         chisq_dict = {
             'chisq' : self.chisq,
             'last_delta_chisq' : self.last_delta_chisq,

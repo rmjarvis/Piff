@@ -212,37 +212,37 @@ class GaussianBlur(Model):
             params = self.init.copy()
         return Star(star.data, star.fit.newParams(params, num=self._num))
 
-    def getProfile(self, params):
+    def getProfile(self, params, star=None):
         """Return a unit-flux FourierGaussian instance corresponding to the current model."""
         return FourierGaussian(self.constrain_params(params))
 
-    def _draw(self, profile, star, convert_func, draw_method):
+    def _draw(self, profile, star, draw_func):
         profile = profile.shift(star.fit.center) * star.fit.flux
-        if convert_func is not None:
-            profile = convert_func(profile)
         image = galsim.Image(star.image.bounds, wcs=star.image.wcs, dtype=float)
-        profile.drawImage(image=image, center=star.image_pos,
-                          method=self._method if draw_method is None else draw_method)
+        if draw_func is None:
+            profile.drawImage(image=image, center=star.image_pos, method=self._method)
+        else:
+            draw_func(profile, image)
         return image.array
 
-    def residual(self, star, convert_func=None, draw_method=None):
+    def residual(self, star, draw_func=None):
         """Return weighted model-minus-data residuals at the current parameters."""
-        profile = self.getProfile(star.fit.get_params(self._num))
-        model = self._draw(profile, star, convert_func, draw_method)
+        profile = self.getProfile(star.fit.get_params(self._num), star=star)
+        model = self._draw(profile, star, draw_func)
         return ((model-star.image.array) * np.sqrt(star.weight.array)).ravel()
 
-    def chisq(self, star, logger=None, convert_func=None, draw_method=None):
+    def chisq(self, star, logger=None, draw_func=None):
         """Build the quadratic objective using analytic Fourier covariance derivatives."""
         raw_params = star.fit.get_params(self._num)
         params = self.constrain_params(raw_params)
         mask = star.weight.array.ravel() != 0
-        b = -self.residual(star, convert_func, draw_method)[mask]
+        b = -self.residual(star, draw_func)[mask]
         chisq = np.dot(b, b)
         sw = np.sqrt(star.weight.array).ravel()[mask]
         A = np.empty((len(b), 3))
         for index in range(3):
             profile = FourierGaussian(params, derivative=index)
-            A[:, index] = self._draw(profile, star, convert_func, draw_method).ravel()[mask] * sw
+            A[:, index] = self._draw(profile, star, draw_func).ravel()[mask] * sw
         # Derivatives are evaluated at the physical covariance, but A dp = b describes
         # increments from the raw parameters retained on the star and by interpolation.
         # This means we need to update b to correspond to the step from the raw params
@@ -250,9 +250,9 @@ class GaussianBlur(Model):
         b += A @ (params - raw_params)
         return Star(star.data, star.fit.withNew(A=A, b=b, chisq=chisq, dof=len(b)))
 
-    def fit(self, star, logger=None, convert_func=None, draw_method=None):
+    def fit(self, star, logger=None, draw_func=None):
         """Minimize chi-squared along one projected quadratic update direction."""
-        measured = self.chisq(star, logger, convert_func, draw_method)
+        measured = self.chisq(star, logger, draw_func)
         raw_params = star.fit.get_params(self._num)
         proposal = raw_params + np.linalg.lstsq(measured.fit.A, measured.fit.b, rcond=None)[0]
         proposal = self.constrain_params(proposal)
@@ -267,7 +267,7 @@ class GaussianBlur(Model):
         def line_chisq(fraction):
             trial = (1-fraction)*raw_params + fraction*proposal
             candidate = Star(star.data, star.fit.newParams(trial, num=self._num))
-            resid = self.residual(candidate, convert_func, draw_method)
+            resid = self.residual(candidate, draw_func)
             return np.dot(resid, resid)
 
         optimum = minimize_scalar(line_chisq, bounds=(0., 1.), method='bounded')

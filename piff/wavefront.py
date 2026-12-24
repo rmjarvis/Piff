@@ -91,8 +91,6 @@ class Wavefront(object):
     :param logger:             A logger object for logging debug info. [default: None]
     """
     def __init__(self,wavefront_kwargs,logger=None):
-        from .config import LoggerWrapper
-        logger = LoggerWrapper(logger)
         self.maxnZ = 37            # hardcoded maximum Zernike index, Noll parameterization
         zformatstr = "z%d"         # hardcoded format string for Zernike coefficients
         self.interp_objects = {}   # store all interpolation objects

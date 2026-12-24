@@ -20,6 +20,7 @@ from contextlib import contextmanager
 
 import fitsio
 import galsim
+import coord  # GalSim Angle reprs use coord.Angle.
 import copy
 import numpy as np
 

@@ -43,7 +43,8 @@ class GSObjectModel(Model):
     * (flux,size):  (Note: flux and size here are numeric values.) Start with flux and size
                     scaled by the given values relative to the measurements.
 
-    All initialization methods use the measured shear and centroid offset.
+    All initialization methods use the measured shear and centroid offset when the shape
+    measurement succeeds. Otherwise, they start from the fiducial profile.
 
     Use type name "GSObject" in a config field to use this model.
 
@@ -174,17 +175,29 @@ class GSObjectModel(Model):
 
         return param_flux, param_du, param_dv, param_scale, param_g1, param_g2, var
 
-    def getProfile(self, params):
+    @staticmethod
+    def _valid_params(params):
+        # Both the model and optimizer parameter vectors end with scale, g1, g2.
+        scale, g1, g2 = params[-3:]
+        return np.all(np.isfinite(params)) and scale > 0 and np.hypot(g1, g2) < 1
+
+    @classmethod
+    def _check_params(cls, params):
+        if not cls._valid_params(params):
+            raise ValueError('GSObjectModel requires positive scale and |g| < 1')
+
+    def getProfile(self, params, star=None):
         """Get a version of the model as a GalSim GSObject
 
         :param params:      A numpy array with either  [ size, g1, g2 ]
                             or  [ cenu, cenv, size, g1, g2 ]
                             depending on if the center of the model is being forced to (0.0, 0.0)
                             or not.
+        :param star:        Optional star. Unused by this model.
 
         :returns: a galsim.GSObject instance
         """
-
+        self._check_params(params)
         if self._fit_flux:
             flux_scaling, *params = params
         if not self._centered:
@@ -201,18 +214,14 @@ class GSObjectModel(Model):
 
         return prof
 
-    def _resid(self, params, star, convert_func, draw_method):
+    def _resid(self, params, star, draw_func):
         """Residual function to use with least_squares.
 
         Essentially "chi" from "chisq", but not summed over pixels yet.
 
         :param params:          A numpy array of model parameters.
         :param star:            A Star instance.
-        :param convert_func:    An optional function to apply to the profile being fit before
-                                drawing it onto the image.  This is used by composite PSFs to
-                                isolate the effect of just this model component.
-        :param draw_method:     The method to use with the GalSim drawImage command to determine
-                                the residuals. [if draw_method is None, use self._method]
+        :param draw_func:       Optional function to draw a candidate profile in a composite PSF.
 
         :returns: "chi" as a flattened numpy array.
         """
@@ -220,16 +229,14 @@ class GSObjectModel(Model):
         flux, du, dv, scale, g1, g2 = params
 
         # Make sure the size and shear are sane.
-        g = g1 + 1j * g2
-        if scale <= 0. or np.abs(g) >= 1.:
-            # Return "infinity"
-            return np.ones_like(image.array.ravel(), dtype=np.float64) * 1.e300
+        if not self._valid_params(params):
+            return np.full(image.array.size, np.inf)
 
         # We shear/dilate/shift the profile as follows.
         #    prof = self.gsobj.dilate(scale).shear(g1=g1, g2=g2).shift(du, dv) * flux
         # However, it is a bit faster to do all these operations at once to avoid some superfluous
         # calculations that GalSim does for each of these steps when done separately.
-        jac = galsim._Shear(g).getMatrix()
+        jac = galsim._Shear(g1 + 1j * g2).getMatrix()
         jac[:,:] *= scale
         flux /= scale**2
         prof = galsim._Transform(self.gsobj, jac, offset=(du,dv), flux_ratio=flux)
@@ -238,12 +245,11 @@ class GSObjectModel(Model):
         model_image = galsim._Image(np.empty_like(image.array, dtype=float),
                                     image.bounds, image.wcs)
 
-        if convert_func is not None:
-            prof = convert_func(prof)
-        if draw_method is None:
-            draw_method = self._method
         try:
-            prof.drawImage(model_image, method=draw_method, center=image_pos)
+            if draw_func is None:
+                prof.drawImage(model_image, method=self._method, center=image_pos)
+            else:
+                draw_func(prof, model_image)
         except galsim.GalSimError:
             # Declare this a *bad* residual if GalSim ran into some kind of error.
             # (Most typically a GalSimFFTSizeError from getting to a place with bad stepk/maxk.)
@@ -279,22 +285,17 @@ class GSObjectModel(Model):
 
         return np.array([flux, du, dv, scale, g1, g2])
 
-    def least_squares_fit(self, star, logger=None, convert_func=None, draw_method=None):
+    def least_squares_fit(self, star, logger, draw_func=None):
         """Fit parameters of the given star using least-squares minimization.
 
         :param star:            A Star to fit.
-        :param logger:          A logger object for logging debug info. [default: None]
-        :param convert_func:    An optional function to apply to the profile being fit before
-                                drawing it onto the image.  This is used by composite PSFs to
-                                isolate the effect of just this model component. [default: None]
-        :param draw_method:     The method to use with galsim.DrawImage to determine the residuals.
-                                [default: 'auto' if include_pixel = True, else 'no_pixel']
+        :param logger:          A logger object for logging debug info.
+        :param draw_func:       Optional function to draw a candidate profile in a composite PSF.
+                                [default: None]
 
         :returns: (flux, dx, dy, scale, g1, g2, flag)
         """
         import warnings
-        from .config import LoggerWrapper
-        logger = LoggerWrapper(logger)
         logger.debug("Start least_squares")
         params = self._get_params(star)
 
@@ -307,7 +308,7 @@ class GSObjectModel(Model):
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
             results = scipy.optimize.least_squares(self._resid, params,
-                                                   args=(star,convert_func,draw_method),
+                                                   args=(star,draw_func),
                                                    **self._scipy_kwargs)
         #logger.debug(results)
         logger.debug("results = %s",results.x)
@@ -319,7 +320,7 @@ class GSObjectModel(Model):
 
         return flux, du, dv, scale, g1, g2, var
 
-    def fit(self, star, fastfit=None, logger=None, convert_func=None, draw_method=None):
+    def fit(self, star, fastfit=None, logger=None, draw_func=None):
         """Fit the image using measured shapes or least-squares minimization.
 
         If ``fastfit`` is True, then the measured size and shape based on second moments will
@@ -341,13 +342,8 @@ class GSObjectModel(Model):
         :param fastfit:         Use measured moments to fit? [default: None, which means use
                                 fitting mode specified in the constructor.]
         :param logger:          A logger object for logging debug info. [default: None]
-        :param convert_func:    An optional function to apply to the profile being fit before
-                                drawing it onto the image.  This is used by composite PSFs to
-                                isolate the effect of just this model component. [default: None;
-                                if provided, fastfit is ignored and taken to be False.]
-        :param draw_method:     The method to use with the GalSim drawImage command to determine
-                                the residuals. [default: None, which uses 'auto' if
-                                include_pixel = True, else 'no_pixel']
+        :param draw_func:       Optional function to draw a candidate profile in a composite PSF.
+                                [default: None; if provided, fastfit is taken to be False.]
 
         :returns: a new Star with the fitted parameters in star.fit
         """
@@ -355,9 +351,9 @@ class GSObjectModel(Model):
         logger = LoggerWrapper(logger)
         if fastfit is None:
             fastfit = self._fastfit
-        if convert_func is not None:
-            # Can't do the moments fit technique if there is a convert_func to apply.
-            # At least not as it is currently structured.  May be possible to convert if there
+        if draw_func is not None:
+            # Can't do the moments fit technique if there are other components involved.
+            # At least not as it is currently structured. May be possible to convert if there
             # is a need, but it seems hard.
             fastfit = False
 
@@ -369,7 +365,7 @@ class GSObjectModel(Model):
             flux, du, dv, scale, g1, g2, var = self.moment_fit(star, logger=logger)
         else:
             flux, du, dv, scale, g1, g2, var = self.least_squares_fit(
-                star, logger=logger, convert_func=convert_func, draw_method=draw_method)
+                star, logger=logger, draw_func=draw_func)
 
         # Make a StarFit object with these parameters
         params = [scale, g1, g2]
@@ -387,16 +383,15 @@ class GSObjectModel(Model):
         params = np.array(params)
 
         # Also need to compute chisq
-        prof = self.getProfile(params) * flux
+        prof = self.getProfile(params, star=star) * flux
         model_image = star.image.copy()
         prof = prof.shift(center)
 
-        if convert_func is not None:
-            prof = convert_func(prof)
-        if draw_method is None:
-            draw_method = self._method
         try:
-            prof.drawImage(model_image, method=draw_method, center=star.image_pos)
+            if draw_func is None:
+                prof.drawImage(model_image, method=self._method, center=star.image_pos)
+            else:
+                draw_func(prof, model_image)
         except galsim.GalSimError:
             # If we get the exception here, then set a large chisq, so it gets outlier rejected.
             chisq = 1.e300
@@ -432,7 +427,12 @@ class GSObjectModel(Model):
         flux, cenu, cenv, size, g1, g2, flag = star.measure_size_shape()
         if not self._raw_size > 0:
             raise RuntimeError("Error computing the size of the reference object")
-        size /= self._raw_size
+        if flag != 0:
+            # If HSM fails, then just start with the fiducial profile.
+            size = 1.0
+            g1 = g2 = cenu = cenv = 0.0
+        else:
+            size /= self._raw_size
 
         flux_scaling = None
         if init == 'zero':
