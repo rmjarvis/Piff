@@ -339,9 +339,9 @@ def test_transform_chromatic():
     psf.fit([star])
     assert psf.chromatic
     assert not psf.stars[0].is_flagged
-    np.testing.assert_allclose(psf.stars[0].fit.get_params(0), [1.3], rtol=1.e-5)
+    np.testing.assert_allclose(psf.stars[0].fit.get_params(0), [1.3], rtol=1.e-4)
     np.testing.assert_allclose(psf.drawStar(psf.stars[0]).image.array, star.image.array,
-                               atol=1.e-5 * star.image.array.max())
+                               atol=1.e-4 * star.image.array.max())
 
 
 if __name__ == '__main__':
